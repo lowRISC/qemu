@@ -49,8 +49,10 @@ config OT_DARJEELING
     select OT_OTP_IF
     select OT_OTP_DJ
     select OT_OTP_OT_BE
+    select OT_PAD_RING
     select OT_PINMUX_DJ
     select OT_PLIC_EXT
+    select OT_PROXY
     select OT_PWRMGR
     select OT_RSTMGR
     select OT_ROM_CTRL
