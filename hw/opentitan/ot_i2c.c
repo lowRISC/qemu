@@ -54,6 +54,7 @@
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "block/aio.h"
+#include "hw/core/cpu.h"
 #include "hw/i2c/i2c.h"
 #include "hw/opentitan/ot_alert.h"
 #include "hw/opentitan/ot_common.h"
@@ -1431,6 +1432,12 @@ static int ot_i2c_target_event(I2CSlave *target, enum i2c_event event)
     BusState *abus = qdev_get_parent_bus(DEVICE(target));
     OtI2CState *s = OT_I2C(abus->parent);
     int ret = 0;
+
+    if ((event == I2C_START_SEND || event == I2C_START_SEND_ASYNC ||
+         event == I2C_START_RECV) &&
+        first_cpu && (first_cpu->halted || first_cpu->disabled)) {
+        return -1;
+    }
 
     if (!ot_i2c_target_enabled(s)) {
         qemu_log_mask(LOG_GUEST_ERROR,
