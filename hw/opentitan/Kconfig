@@ -185,6 +185,9 @@ config OT_PRINCE
 config OT_PRNG
     bool
 
+config OT_PROXY
+    bool
+
 config OT_PWM
     bool
 
