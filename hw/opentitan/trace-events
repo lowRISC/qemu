@@ -185,6 +185,12 @@ ot_edn_xinfo(unsigned appid, const char *func, int line, const char *msg, uint32
 ot_eg_pad_ring_reset(const char *id, const char *stage) "%s: %s"
 ot_eg_pad_ring_reset_value(const char *id, const char *pad, char lvl) "%s: pad %s {%c}"
 
+# ot_pad_ring.c
+ot_pad_ring_reset(const char *id, const char *stage) "%s: %s"
+ot_pad_ring_core_attr(const char *id, const char *pad, uint32_t attr) "%s: pad %s attr=0x%08x"
+ot_pad_ring_core_out(const char *id, const char *pad, bool level) "%s: pad %s out level=%d"
+ot_pad_ring_wire_change(const char *id, const char *pad, bool level) "%s: pad %s wire=%d"
+
 # ot_entropy_src.c
 
 ot_entropy_src_available(const char *id, const char *state, int st) "%s: entropy source is ready in [%s:%u]"
