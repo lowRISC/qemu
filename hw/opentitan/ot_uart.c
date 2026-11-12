@@ -41,6 +41,7 @@
 #include "exec/icount.h"
 #include "hw/opentitan/ot_alert.h"
 #include "hw/opentitan/ot_common.h"
+#include "hw/opentitan/ot_pinmux_eg.h"
 #include "hw/opentitan/ot_uart.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/qdev-properties.h"
@@ -335,45 +336,60 @@ static CharFrontend *ot_uart_get_rx_chr(OtUARTState *s)
 void ot_uart_update_pinmux(const uint32_t *mio_outsel,
                            const uint32_t *mio_periph_insel)
 {
-    static const unsigned out_pads[4] = { 26u, 14u, 5u, 1u };
-    static const unsigned in_sels[4] = { 27u, 15u, 6u, 2u };
+    static const OtPinmuxEgMioPad out_pads[4] = {
+        OT_PINMUX_EG_MIO_IOC4, /* Channel 0 (console / UART0 default TX) */
+        OT_PINMUX_EG_MIO_IOB5, /* Channel 1 (dut     / UART1 default TX) */
+        OT_PINMUX_EG_MIO_IOA5, /* Channel 2 (          UART2 default TX) */
+        OT_PINMUX_EG_MIO_IOA1, /* Channel 3 (          UART3 default TX) */
+    };
+    static const unsigned in_sels[4] = {
+        OT_PINMUX_EG_INSEL_MIO_OFFSET + OT_PINMUX_EG_MIO_IOC3, /* Channel 0 */
+        OT_PINMUX_EG_INSEL_MIO_OFFSET + OT_PINMUX_EG_MIO_IOB4, /* Channel 1 */
+        OT_PINMUX_EG_INSEL_MIO_OFFSET + OT_PINMUX_EG_MIO_IOA4, /* Channel 2 */
+        OT_PINMUX_EG_INSEL_MIO_OFFSET + OT_PINMUX_EG_MIO_IOA0, /* Channel 3 */
+    };
 
-    for (int u = 0; u < 4; u++) {
+    for (unsigned u = 0; u < 4u; u++) {
         OtUARTState *s = ot_uart_instances[u];
         if (s) {
             OtUARTState *owner = NULL;
-            for (int ch = 0; ch < 4; ch++) {
-                if (mio_outsel[out_pads[ch]] == (uint32_t)(45 + u)) {
+            for (unsigned ch = 0; ch < 4u; ch++) {
+                if (mio_outsel[out_pads[ch]] ==
+                    (uint32_t)(OT_PINMUX_EG_PERIPH_OUT_UART0_TX + u)) {
                     owner = ot_uart_instances[ch];
                     break;
                 }
             }
-            if (!owner && mio_outsel[out_pads[u]] <= 2u) {
+            if (!owner &&
+                mio_outsel[out_pads[u]] <= OT_PINMUX_EG_PERIPH_OUT_HIGH_Z) {
                 owner = s;
             }
             s->tx_chr_owner = owner;
         }
     }
 
-    for (int ch = 0; ch < 4; ch++) {
+    for (unsigned ch = 0; ch < 4u; ch++) {
         OtUARTState *ch_dev = ot_uart_instances[ch];
         if (ch_dev) {
             OtUARTState *target = NULL;
-            for (int u = 0; u < 4; u++) {
-                if (mio_periph_insel[42 + u] == in_sels[ch]) {
+            for (unsigned u = 0; u < 4u; u++) {
+                if (mio_periph_insel[OT_PINMUX_EG_PERIPH_IN_UART0_RX + u] ==
+                    in_sels[ch]) {
                     target = ot_uart_instances[u];
                     break;
                 }
             }
-            if (!target && mio_periph_insel[42 + ch] <= 1u &&
-                mio_outsel[out_pads[ch]] <= 2u) {
+            if (!target &&
+                mio_periph_insel[OT_PINMUX_EG_PERIPH_IN_UART0_RX + ch] <=
+                    OT_PINMUX_EG_INSEL_CONSTANT_ONE &&
+                mio_outsel[out_pads[ch]] <= OT_PINMUX_EG_PERIPH_OUT_HIGH_Z) {
                 target = ch_dev;
             }
             ch_dev->rx_target_uart = target;
         }
     }
 
-    for (int ch = 0; ch < 4; ch++) {
+    for (unsigned ch = 0; ch < 4u; ch++) {
         OtUARTState *ch_dev = ot_uart_instances[ch];
         if (ch_dev && ch_dev->rx_target_uart) {
             OtUARTState *target = ch_dev->rx_target_uart;

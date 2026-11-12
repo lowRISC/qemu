@@ -181,10 +181,6 @@ ot_edn_schedule(unsigned appid, const char *cause) "a#%u %s"
 ot_edn_update_genbits_ready(unsigned appid, unsigned rem, unsigned fslot, bool accept) "a#%u rem packet %u, free slot %u, accept? %u"
 ot_edn_xinfo(unsigned appid, const char *func, int line, const char *msg, uint32_t value) "a#%u %s:%d %s 0x%08x"
 
-# ot_eg_pad_ring.c
-ot_eg_pad_ring_reset(const char *id, const char *stage) "%s: %s"
-ot_eg_pad_ring_reset_value(const char *id, const char *pad, char lvl) "%s: pad %s {%c}"
-
 # ot_pad_ring.c
 ot_pad_ring_reset(const char *id, const char *stage) "%s: %s"
 ot_pad_ring_core_attr(const char *id, const char *pad, uint32_t attr) "%s: pad %s attr=0x%08x"
@@ -666,7 +662,6 @@ ot_uart_irqs(const char *id, uint32_t active, uint32_t mask, uint32_t eff) "%s: 
 # ot_usbdev.c
 
 ot_usbdev_address_changed(const char *id, uint8_t address) "%s: %d"
-ot_usbdev_chr_process_cmd(const char *id, const char *cmd) "%s: %s"
 ot_usbdev_chr_usb_event_handler(const char *id, int event) "%s: server event=%d"
 ot_usbdev_cancel(const char *id, uint32_t xfer_id, const char *msg) "%s: xfer_id=%u: %s"
 ot_usbdev_complete_transfer(const char *id, uint32_t cmdid, uint32_t xfered_len, const char *status, const char *msg) "%s: cmdid=%u, len=%u, status=%s: %s"

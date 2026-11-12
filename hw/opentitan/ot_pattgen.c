@@ -12,7 +12,6 @@
 #include "qemu/timer.h"
 #include "hw/opentitan/ot_alert.h"
 #include "hw/opentitan/ot_common.h"
-#include "hw/opentitan/ot_gpio_eg.h"
 #include "hw/opentitan/ot_pattgen.h"
 #include "hw/qdev-properties.h"
 #include "hw/registerfields.h"
@@ -41,7 +40,7 @@ REG32(SIZE, 0x2cu)
 
 typedef struct {
     bool active;
-    bool pending_start;
+    bool running;
     bool polarity;
     bool inactive_pcl;
     bool inactive_pda;
@@ -49,6 +48,9 @@ typedef struct {
     uint64_t data;
     uint32_t len;
     uint32_t reps;
+    uint32_t step;
+    uint32_t total_steps;
+    int64_t start_ns;
 } OtPattgenChan;
 
 struct OtPattgenState {
@@ -57,9 +59,8 @@ struct OtPattgenState {
     MemoryRegion mmio;
     IbexIRQ irqs[PARAM_NUM_IRQS];
     IbexIRQ alert;
+    IbexIRQ outputs[4];
     QEMUTimer *timer;
-
-    OtGpioEgState *gpio;
 
     uint32_t regs[REGS_COUNT];
     OtPattgenChan chan[PARAM_NUM_CHANNELS];
@@ -93,7 +94,7 @@ static void ot_pattgen_latch_channel(OtPattgenState *s, unsigned c)
     ch->reps = (size >> (c == 0u ? 6u : 22u)) & 0x3ffu;
 }
 
-bool ot_pattgen_get_pin_level(OtPattgenState *s, unsigned pin_idx)
+static bool ot_pattgen_get_pin_level(OtPattgenState *s, unsigned pin_idx)
 {
     if (!s || pin_idx >= 4u) {
         return false;
@@ -101,84 +102,75 @@ bool ot_pattgen_get_pin_level(OtPattgenState *s, unsigned pin_idx)
     return (pin_idx & 1u) ? s->pcl[pin_idx >> 1u] : s->pda[pin_idx >> 1u];
 }
 
+static void ot_pattgen_update_outputs(OtPattgenState *s)
+{
+    for (unsigned i = 0; i < 4u; i++) {
+        ibex_irq_set(&s->outputs[i], (int)ot_pattgen_get_pin_level(s, i));
+    }
+}
+
+static int64_t ot_pattgen_chan_step_ns(const OtPattgenChan *ch, uint32_t step)
+{
+    uint64_t delta_ns =
+        ((uint64_t)step * ((uint64_t)ch->prediv + 1ULL) * 1000000000ULL) /
+        6000000ULL;
+    return ch->start_ns + (int64_t)MAX(delta_ns, (uint64_t)step * 100ULL);
+}
+
+static void ot_pattgen_schedule_timer(OtPattgenState *s)
+{
+    int64_t next_ns = INT64_MAX;
+    for (unsigned c = 0; c < PARAM_NUM_CHANNELS; c++) {
+        const OtPattgenChan *ch = &s->chan[c];
+        if (ch->running && ch->step < ch->total_steps) {
+            int64_t t_ns = ot_pattgen_chan_step_ns(ch, ch->step + 1u);
+            next_ns = MIN(next_ns, t_ns);
+        }
+    }
+    if (next_ns != INT64_MAX) {
+        timer_mod_ns(s->timer, next_ns);
+    } else {
+        timer_del(s->timer);
+    }
+}
+
 static void ot_pattgen_timer_cb(void *opaque)
 {
     OtPattgenState *s = OT_PATTGEN(opaque);
-    bool run_ch[PARAM_NUM_CHANNELS] = { false, false };
-    uint32_t total_steps[PARAM_NUM_CHANNELS] = { 0, 0 };
-    uint32_t k[PARAM_NUM_CHANNELS] = { 1, 1 };
-
-    for (unsigned c = 0; c < PARAM_NUM_CHANNELS; c++) {
-        bool en = (bool)((s->regs[R_CTRL] >> c) & 1u);
-        if (en && s->chan[c].pending_start) {
-            s->chan[c].pending_start = false;
-            s->chan[c].active = true;
-            run_ch[c] = true;
-            uint32_t total_bits =
-                (s->chan[c].len + 1u) * (s->chan[c].reps + 1u);
-            total_steps[c] = 2u * total_bits;
-            k[c] = 0;
-        }
-    }
-
-    if (!run_ch[0] && !run_ch[1]) {
-        return;
-    }
-
-    uint64_t base_us =
-        (s->gpio ? ot_gpio_eg_get_total_us(s->gpio) : 0ULL) + 10000ULL;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t done_mask = 0;
 
-    if (s->gpio) {
-        ot_gpio_eg_set_pattgen_batch(s->gpio, true);
-    }
-
-    while ((run_ch[0] && k[0] <= total_steps[0]) ||
-           (run_ch[1] && k[1] <= total_steps[1])) {
-        uint64_t step_us[PARAM_NUM_CHANNELS] = { UINT64_MAX, UINT64_MAX };
-        for (unsigned c = 0; c < PARAM_NUM_CHANNELS; c++) {
-            if (run_ch[c] && k[c] <= total_steps[c]) {
-                uint64_t t_ns =
-                    ((uint64_t)k[c] * ((uint64_t)s->chan[c].prediv + 1ULL) *
-                     1000000000ULL) /
-                    6000000ULL;
-                step_us[c] = base_us + (t_ns / 1000ULL);
+    for (unsigned c = 0; c < PARAM_NUM_CHANNELS; c++) {
+        OtPattgenChan *ch = &s->chan[c];
+        if (!ch->running || ch->step >= ch->total_steps) {
+            continue;
+        }
+        int64_t t_ns = ot_pattgen_chan_step_ns(ch, ch->step + 1u);
+        if (t_ns <= now) {
+            ch->step++;
+            if (ch->step < ch->total_steps) {
+                bool pcl_int = (ch->step & 1u) != 0;
+                s->pcl[c] = ch->polarity ? !pcl_int : pcl_int;
+                unsigned bit_idx = (ch->step / 2u) % (ch->len + 1u);
+                s->pda[c] = (bool)((ch->data >> bit_idx) & 1u);
+            } else {
+                ch->running = false;
+                ch->active = false;
+                s->pcl[c] = ch->inactive_pcl;
+                s->pda[c] = ch->inactive_pda;
+                done_mask |= (1u << c);
             }
         }
-
-        uint64_t next_us = MIN(step_us[0], step_us[1]);
-
-        for (unsigned c = 0; c < PARAM_NUM_CHANNELS; c++) {
-            if (run_ch[c] && k[c] <= total_steps[c] && step_us[c] == next_us) {
-                uint32_t step = k[c];
-                if (step < total_steps[c]) {
-                    bool pcl_int = (step & 1u) != 0;
-                    s->pcl[c] = s->chan[c].polarity ? !pcl_int : pcl_int;
-                    unsigned bit_idx = (step / 2u) % (s->chan[c].len + 1u);
-                    s->pda[c] = (bool)((s->chan[c].data >> bit_idx) & 1u);
-                } else {
-                    s->chan[c].active = false;
-                    s->pcl[c] = s->chan[c].inactive_pcl;
-                    s->pda[c] = s->chan[c].inactive_pda;
-                    done_mask |= (1u << c);
-                }
-                k[c]++;
-            }
-        }
-
-        if (s->gpio) {
-            ot_gpio_eg_notify_pattgen_change(s->gpio, next_us);
-        }
     }
 
-    if (s->gpio) {
-        ot_gpio_eg_set_pattgen_batch(s->gpio, false);
-    }
+    ot_pattgen_update_outputs(s);
 
     if (done_mask) {
         s->regs[R_INTR_STATE] |= done_mask;
         ot_pattgen_update_irqs(s);
     }
+
+    ot_pattgen_schedule_timer(s);
 }
 
 static bool ot_pattgen_accepts(void *opaque, hwaddr addr, unsigned size,
@@ -239,14 +231,12 @@ static void ot_pattgen_write(void *opaque, hwaddr addr, uint64_t val64,
     default: {
         uint32_t old_ctrl = s->regs[R_CTRL];
         s->regs[reg] = val32;
-        bool schedule_timer = false;
-        uint64_t max_duration_ns = 0;
 
         for (unsigned c = 0; c < PARAM_NUM_CHANNELS; c++) {
             bool was_en = (bool)((old_ctrl >> c) & 1u);
             bool now_en = (bool)((s->regs[R_CTRL] >> c) & 1u);
             if (!now_en) {
-                s->chan[c].pending_start = false;
+                s->chan[c].running = false;
                 ot_pattgen_latch_channel(s, c);
                 if (s->chan[c].active) {
                     s->pda[c] = (bool)(s->chan[c].data & 1u);
@@ -258,27 +248,18 @@ static void ot_pattgen_write(void *opaque, hwaddr addr, uint64_t val64,
             } else if (!was_en && now_en) {
                 ot_pattgen_latch_channel(s, c);
                 s->chan[c].active = true;
-                s->chan[c].pending_start = true;
-                schedule_timer = true;
-                uint64_t total_steps =
-                    2ULL * ((uint64_t)s->chan[c].len + 1ULL) *
-                    ((uint64_t)s->chan[c].reps + 1ULL);
-                uint64_t dur_ns =
-                    (total_steps * ((uint64_t)s->chan[c].prediv + 1ULL) *
-                     1000000000ULL) /
-                    6000000ULL;
-                max_duration_ns = MAX(max_duration_ns, MAX(dur_ns, 1000ULL));
+                s->chan[c].running = true;
+                s->chan[c].step = 0u;
+                s->chan[c].total_steps =
+                    2u * (s->chan[c].len + 1u) * (s->chan[c].reps + 1u);
+                s->chan[c].start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                s->pda[c] = (bool)(s->chan[c].data & 1u);
+                s->pcl[c] = s->chan[c].polarity;
             }
         }
 
-        if (s->gpio) {
-            ot_gpio_eg_notify_pattgen_change(s->gpio, 0);
-        }
-
-        if (schedule_timer) {
-            timer_mod_ns(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                                       (int64_t)max_duration_ns);
-        }
+        ot_pattgen_update_outputs(s);
+        ot_pattgen_schedule_timer(s);
         break;
     }
     }
@@ -301,8 +282,6 @@ static const MemoryRegionOps ot_pattgen_regs_ops = {
 
 static const Property ot_pattgen_properties[] = {
     DEFINE_PROP_STRING(OT_COMMON_DEV_ID, OtPattgenState, ot_id),
-    DEFINE_PROP_LINK("gpio", OtPattgenState, gpio, TYPE_OT_GPIO_EG,
-                     OtGpioEgState *),
 };
 
 static void ot_pattgen_reset(DeviceState *dev)
@@ -317,6 +296,7 @@ static void ot_pattgen_reset(DeviceState *dev)
         s->pcl[c] = false;
     }
     ot_pattgen_update_irqs(s);
+    ot_pattgen_update_outputs(s);
     ibex_irq_set(&s->alert, 0);
 }
 
@@ -332,6 +312,7 @@ static void ot_pattgen_init(Object *obj)
         ibex_sysbus_init_irq(obj, &s->irqs[i]);
     }
     ibex_qdev_init_irq(obj, &s->alert, OT_DEVICE_ALERT);
+    ibex_qdev_init_irqs_default(obj, s->outputs, OT_PATTGEN_OUTPUT, 4u, -1);
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, &ot_pattgen_timer_cb, s);
 }
