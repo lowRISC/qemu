@@ -19,6 +19,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(OtSysrstCtrlState, OT_SYSRST_CTRL)
 #define OT_SYSRST_CTRL_RST_REQ  TYPE_OT_SYSRST_CTRL "-rst-req"
 #define OT_SYSRST_CTRL_WKUP_REQ TYPE_OT_SYSRST_CTRL "-wkup-req"
 #define OT_SYSRST_CTRL_INPUT    TYPE_OT_SYSRST_CTRL "-input"
+#define OT_SYSRST_CTRL_OUTPUT   TYPE_OT_SYSRST_CTRL "-output"
 
 enum OtSysrstCtrlInput {
     OT_SYSRST_CTRL_IN_AC_PRESENT = 0,
@@ -31,8 +32,5 @@ enum OtSysrstCtrlInput {
     OT_SYSRST_CTRL_IN_FLASH_WP_L = 7,
     OT_SYSRST_CTRL_IN_COUNT = 8,
 };
-
-int ot_sysrst_ctrl_get_outsel_level(const OtSysrstCtrlState *s,
-                                    uint32_t outsel);
 
 #endif /* HW_OPENTITAN_OT_SYSRST_CTRL_H */
