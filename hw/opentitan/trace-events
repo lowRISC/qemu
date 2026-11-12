@@ -191,6 +191,9 @@ ot_pad_ring_core_attr(const char *id, const char *pad, uint32_t attr) "%s: pad %
 ot_pad_ring_core_out(const char *id, const char *pad, bool level) "%s: pad %s out level=%d"
 ot_pad_ring_wire_change(const char *id, const char *pad, bool level) "%s: pad %s wire=%d"
 
+# ot_proxy.c
+ot_proxy_cmd(const char *id, const char *cmd) "%s: cmd=%s"
+
 # ot_entropy_src.c
 
 ot_entropy_src_available(const char *id, const char *state, int st) "%s: entropy source is ready in [%s:%u]"
