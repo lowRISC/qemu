@@ -402,7 +402,17 @@ static void ot_gpio_eg_update_data_in(OtGpioEgState *s)
                 if (((s->data_oe >> g) & 1u) &&
                     ot_pinmux_eg_get_mio_outsel(s->pinmux, mio_pad) ==
                         (3u + g)) {
-                    eff_oe |= (1u << g);
+                    uint32_t pad_attr =
+                        ot_pinmux_eg_get_mio_pad_attr(s->pinmux, mio_pad);
+                    bool od = (bool)(pad_attr &
+                                     (OT_PINMUX_PAD_ATTR_OD_EN_MASK |
+                                      OT_PINMUX_PAD_ATTR_VIRTUAL_OD_EN_MASK));
+                    bool pad_inv =
+                        (bool)(pad_attr & OT_PINMUX_PAD_ATTR_INVERT_MASK);
+                    bool out_val = (bool)((s->data_out >> g) & 1u);
+                    if (!(od && (out_val ^ pad_inv))) {
+                        eff_oe |= (1u << g);
+                    }
                 }
             }
         }
