@@ -3604,6 +3604,17 @@ static void ot_flash_load(OtFlashState *s, Error **errp)
         (1u << 7) | (1u << 8) | (1u << 9) | (1u << 15) | (1u << 16) |
         (1u << 22);
     flash->info_page_provisioned_bm = ~unprovisioned_default_mask;
+    unsigned total_info_pages =
+        (flash->bank_count * flash->info_size) / BYTES_PER_PAGE;
+    for (unsigned p = 0; p < total_info_pages && p < 32u; p++) {
+        const uint32_t *page_words = &flash->info[p * words_per_page];
+        for (unsigned w = 0; w < words_per_page; w++) {
+            if (page_words[w] != 0xFFFFFFFFu) {
+                flash->info_page_provisioned_bm |= (1u << p);
+                break;
+            }
+        }
+    }
 }
 
 #if DATA_PART_USE_IO_OPS
