@@ -1913,7 +1913,7 @@ static void ot_flash_op_prog(OtFlashState *s)
          * Bits cannot be programmed back to 1 once programmed to 0; they must
          * be erased instead.
          */
-        g_assert(word_address <
+        g_assert(((word_address + 1u) * sizeof(uint32_t)) <=
                  ((s->op.info_part ? storage->info_size : storage->data_size) *
                   storage->bank_count));
         uint32_t prev_word = dest[word_address];
@@ -1985,7 +1985,7 @@ static void ot_flash_op_erase_page(OtFlashState *s, unsigned address)
     unsigned page_address = address - (address % page_size);
     unsigned word_address = page_address / sizeof(uint32_t);
 
-    g_assert((word_address + page_size) <
+    g_assert((page_address + page_size) <=
              ((s->op.info_part ? storage->info_size : storage->data_size) *
               storage->bank_count));
     memset(&dest[word_address], 0xFF, page_size);
@@ -2054,14 +2054,14 @@ static void ot_flash_op_erase_bank(OtFlashState *s, unsigned address)
     unsigned data_address, info_address = 0u;
     if (!s->op.info_part) {
         data_address = bank_address;
-        g_assert((data_address + bank_size) <=
+        g_assert(((data_address * sizeof(uint32_t)) + bank_size) <=
                  (storage->data_size * storage->bank_count));
         memset(&storage->data[data_address], 0xFF, bank_size);
         trace_ot_flash_erase(s->ot_id, s->op.info_part, data_address,
                              bank_size);
     } else {
         info_address = bank_address;
-        g_assert((info_address + bank_size) <=
+        g_assert(((info_address * sizeof(uint32_t)) + bank_size) <=
                  (storage->info_size * storage->bank_count));
         memset(&storage->info[info_address], 0xFF, bank_size);
         unsigned pages_per_bank = storage->info_size / BYTES_PER_PAGE;
@@ -2074,7 +2074,7 @@ static void ot_flash_op_erase_bank(OtFlashState *s, unsigned address)
 
         bank_size = storage->data_size;
         data_address = bank_size * bank / sizeof(uint32_t);
-        g_assert((data_address + bank_size) <=
+        g_assert(((data_address * sizeof(uint32_t)) + bank_size) <=
                  (storage->data_size * storage->bank_count));
         memset(&storage->data[data_address], 0xFF, bank_size);
         trace_ot_flash_erase(s->ot_id, false, data_address, bank_size);
@@ -2111,7 +2111,7 @@ static void ot_flash_op_erase_bank(OtFlashState *s, unsigned address)
                           s->ot_id);
             uint32_t ebit = s->op.hw ? R_FAULT_STATUS_PROG_ERR_MASK :
                                        R_ERR_CODE_PROG_ERR_MASK;
-            ot_flash_set_error(s, ebit, address * sizeof(uint32_t));
+            ot_flash_set_error(s, ebit, address);
             ot_flash_op_complete(s);
             return;
         }
