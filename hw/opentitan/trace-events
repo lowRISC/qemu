@@ -181,9 +181,14 @@ ot_edn_schedule(unsigned appid, const char *cause) "a#%u %s"
 ot_edn_update_genbits_ready(unsigned appid, unsigned rem, unsigned fslot, bool accept) "a#%u rem packet %u, free slot %u, accept? %u"
 ot_edn_xinfo(unsigned appid, const char *func, int line, const char *msg, uint32_t value) "a#%u %s:%d %s 0x%08x"
 
-# ot_eg_pad_ring.c
-ot_eg_pad_ring_reset(const char *id, const char *stage) "%s: %s"
-ot_eg_pad_ring_reset_value(const char *id, const char *pad, char lvl) "%s: pad %s {%c}"
+# ot_pad_ring.c
+ot_pad_ring_reset(const char *id, const char *stage) "%s: %s"
+ot_pad_ring_core_attr(const char *id, const char *pad, uint32_t attr) "%s: pad %s attr=0x%08x"
+ot_pad_ring_core_out(const char *id, const char *pad, bool level) "%s: pad %s out level=%d"
+ot_pad_ring_wire_change(const char *id, const char *pad, bool level) "%s: pad %s wire=%d"
+
+# ot_proxy.c
+ot_proxy_cmd(const char *id, const char *cmd) "%s: cmd=%s"
 
 # ot_entropy_src.c
 
@@ -514,6 +519,7 @@ ot_rstmgr_io_read_out(const char *id, uint32_t addr, const char * regname, uint3
 ot_rstmgr_io_write(const char *id, uint32_t addr, const char * regname, uint32_t val, uint32_t pc) "%s: addr=0x%02x (%s), val=0x%x, pc=0x%x"
 ot_rstmgr_reset(const char *id, const char *phase) "%s: %s"
 ot_rstmgr_reset_req(const char *id, const char *req, uint32_t reqix, bool fastclk) "%s: %s reset_info:0x%8x @%u"
+ot_rstmgr_por_ni(const char *id, int level, bool asserted) "%s: por_ni level=%d asserted=%d"
 ot_rstmgr_sw_reset(const char *id, const char *devpath) "%s: SW reset %s"
 ot_rstmgr_sw_rst(const char *id, const char *path, bool reset) "%s: %s: reset:%u"
 
@@ -656,7 +662,6 @@ ot_uart_irqs(const char *id, uint32_t active, uint32_t mask, uint32_t eff) "%s: 
 # ot_usbdev.c
 
 ot_usbdev_address_changed(const char *id, uint8_t address) "%s: %d"
-ot_usbdev_chr_process_cmd(const char *id, const char *cmd) "%s: %s"
 ot_usbdev_chr_usb_event_handler(const char *id, int event) "%s: server event=%d"
 ot_usbdev_cancel(const char *id, uint32_t xfer_id, const char *msg) "%s: xfer_id=%u: %s"
 ot_usbdev_complete_transfer(const char *id, uint32_t cmdid, uint32_t xfered_len, const char *status, const char *msg) "%s: cmdid=%u, len=%u, status=%s: %s"

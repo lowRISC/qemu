@@ -37,6 +37,7 @@
 #include "qemu/timer.h"
 #include "qemu/typedefs.h"
 #include "qapi/error.h"
+#include "hw/core/cpu.h"
 #include "hw/opentitan/ot_alert.h"
 #include "hw/opentitan/ot_common.h"
 #include "hw/opentitan/ot_i2c.h"
@@ -173,11 +174,13 @@ struct OtRstMgrState {
     QEMUBH *bus_reset_bh;
     QEMUTimer *sw_reset_timer;
     CPUState *cpu;
+    bool reset_bus_queued;
 
     uint32_t *regs;
     uint32_t cpu_info_dump[8];
     uint32_t alert_info_dump[9];
     bool por; /* Power-On Reset property */
+    bool por_n_held;
 
     char *ot_id;
     uint32_t fatal_reset;
@@ -330,13 +333,9 @@ static void ot_rstmgr_sw_reset_timer_cb(void *opaque)
 
 extern void riscv_cpu_get_crash_dump(CPUState *cs, uint32_t dump[8]);
 
-static void ot_rstmgr_reset_bus(void *opaque)
+static void ot_rstmgr_do_reset_bus(OtRstMgrState *s)
 {
-    OtRstMgrState *s = opaque;
-
-    g_assert(s->cpu);
-
-    if (!s->cpu->stopped) {
+    if (!qemu_cpu_is_self(s->cpu) && !s->cpu->stopped) {
         /* request the vCPU to stop */
         s->cpu->stop = true;
 
@@ -355,9 +354,8 @@ static void ot_rstmgr_reset_bus(void *opaque)
         replay_mutex_lock();
         bql_lock();
         qemu_notify_event();
-    } else {
-        s->cpu->stop = false;
     }
+    s->cpu->stop = false;
 
     if (s->regs[R_CPU_INFO_CTRL] & R_CPU_INFO_CTRL_EN_MASK) {
         riscv_cpu_get_crash_dump(s->cpu, s->cpu_info_dump);
@@ -372,6 +370,41 @@ static void ot_rstmgr_reset_bus(void *opaque)
     }
 
     ibex_irq_raise(&s->soc_reset);
+}
+
+static void ot_rstmgr_reset_bus_on_cpu(CPUState *cpu, run_on_cpu_data data)
+{
+    OtRstMgrState *s = data.host_ptr;
+
+    (void)cpu;
+    if (!s->reset_bus_queued) {
+        return;
+    }
+    s->reset_bus_queued = false;
+    ot_rstmgr_do_reset_bus(s);
+}
+
+static void ot_rstmgr_reset_bus(void *opaque)
+{
+    OtRstMgrState *s = opaque;
+
+    g_assert(s->cpu);
+
+    if (s->cpu->running) {
+        if (!s->reset_bus_queued) {
+            s->reset_bus_queued = true;
+            cpu_exit(s->cpu);
+            async_run_on_cpu(s->cpu, &ot_rstmgr_reset_bus_on_cpu,
+                             RUN_ON_CPU_HOST_PTR(s));
+        }
+        return;
+    }
+
+    if (s->reset_bus_queued) {
+        return;
+    }
+
+    ot_rstmgr_do_reset_bus(s);
 }
 
 static int ot_rstmgr_sw_rst_walker(DeviceState *dev, void *opaque)
@@ -477,13 +510,57 @@ static void ot_rstmgr_reset_req(void *opaque, int irq, int level)
     trace_ot_rstmgr_reset_req(s->ot_id, REQ_NAME(level), req, fastclk);
 
     if (s->cpu) {
-        cpu_pause(s->cpu);
+        if (qemu_cpu_is_self(s->cpu)) {
+            cpu_exit(s->cpu);
+        } else {
+            cpu_pause(s->cpu);
+        }
     }
 
     if (level == OT_RSTMGR_RESET_RV_DM) {
         ot_rstmgr_reset_bus(s);
     } else {
         qemu_bh_schedule(s->bus_reset_bh);
+    }
+}
+
+static void ot_rstmgr_por_ni(void *opaque, int irq, int level)
+{
+    OtRstMgrState *s = opaque;
+    DeviceState *dev = DEVICE(s);
+    Object *soc = OBJECT(dev)->parent ? OBJECT(dev)->parent : OBJECT(dev);
+
+    g_assert(irq == 0);
+
+    bool asserted = (level == 0);
+    trace_ot_rstmgr_por_ni(s->ot_id, level, asserted);
+
+    if (s->por_n_held == asserted) {
+        if (!asserted && !runstate_is_running() &&
+            runstate_check(RUN_STATE_PAUSED)) {
+            vm_start();
+        }
+        return;
+    }
+    s->por_n_held = asserted;
+
+    if (!s->cpu) {
+        s->cpu = ot_common_get_local_cpu(dev);
+    }
+
+    if (asserted) {
+        s->por = true;
+        s->regs[R_RESET_INFO] |= R_RESET_INFO_POR_MASK;
+        if (s->cpu) {
+            s->cpu->disabled = true;
+            cpu_pause(s->cpu);
+        }
+        resettable_assert_reset(soc, RESET_TYPE_COLD);
+    } else {
+        resettable_release_reset(soc, RESET_TYPE_COLD);
+        if (!runstate_is_running()) {
+            vm_start();
+        }
     }
 }
 
@@ -748,6 +825,7 @@ static void ot_rstmgr_reset_enter(Object *obj, ResetType type)
 
     qemu_bh_cancel(s->bus_reset_bh);
     timer_del(s->sw_reset_timer);
+    s->reset_bus_queued = false;
 
     uint32_t reset_info = s->regs[R_RESET_INFO];
     uint32_t alert_info_ctrl = s->regs[R_ALERT_INFO_CTRL];
@@ -851,6 +929,8 @@ static void ot_rstmgr_init(Object *obj)
 
     qdev_init_gpio_in_named(DEVICE(obj), &ot_rstmgr_reset_req,
                             OT_RSTMGR_RST_REQ, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), &ot_rstmgr_por_ni, OT_RSTMGR_POR_NI,
+                            1);
 
     s->bus_reset_bh = qemu_bh_new(&ot_rstmgr_reset_bus, s);
     s->sw_reset_timer =

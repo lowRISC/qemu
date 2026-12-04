@@ -30,11 +30,13 @@
 #include "qemu/typedefs.h"
 #include "qom/object.h"
 #include "chardev/char-fe.h"
+#include "hw/core/cpu.h"
 #include "hw/i2c/i2c.h"
+#include "hw/irq.h"
 #include "hw/opentitan/ot_common.h"
 #include "hw/opentitan/ot_i2c.h"
 #include "hw/opentitan/ot_i2c_host_proxy.h"
-#include "hw/opentitan/ot_pinmux_eg.h"
+#include "hw/opentitan/ot_pad_ring.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/qdev-properties.h"
 #include "trace.h"
@@ -91,6 +93,7 @@ struct OtI2CHostProxyState {
     guint watch_tag;
 
     CharFrontend chr;
+    char *scl_pad;
 };
 
 struct OtI2CHostProxyClass {
@@ -122,20 +125,40 @@ static void ot_i2c_host_proxy_stall(OtI2CHostProxyState *s)
     timer_mod(s->stall_timer, (int64_t)(now + I2C_PROXY_STALL_NS));
 }
 
+static void ot_i2c_host_proxy_notify_scl(OtI2CHostProxyState *s)
+{
+    if (!s->scl_pad || !first_cpu ||
+        (!first_cpu->halted && !first_cpu->disabled)) {
+        return;
+    }
+    DeviceState *pad_ring =
+        DEVICE(object_resolve_path_type("", TYPE_OT_PAD_RING, NULL));
+    if (!pad_ring) {
+        return;
+    }
+    int pad = ot_pad_ring_find_pad(OT_PAD_RING(pad_ring), s->scl_pad);
+    if (pad < 0) {
+        return;
+    }
+    qemu_irq ext_in = qdev_get_gpio_in_named(pad_ring, OT_PAD_RING_EXT_IN, pad);
+    if (!ext_in) {
+        return;
+    }
+    static const int pulse[] = { 0, 1, 0, -1 };
+    for (size_t idx = 0; idx < ARRAY_SIZE(pulse); idx++) {
+        qemu_set_irq(ext_in, pulse[idx]);
+    }
+}
+
 static void
 ot_i2c_host_proxy_start_transfer(OtI2CHostProxyState *s, bool read_transfer)
 {
     s->pending_op = PROXY_PENDING_NONE;
-    if (ot_pinmux_eg_trigger_mio_wkup(7u)) {
-        ot_i2c_host_proxy_put_nack(s);
-        s->parser_state = CMD_I2C_INIT;
-        ot_i2c_host_proxy_stall(s);
-        return;
-    }
 
     s->bus = ot_i2c_get_active_target_bus(s->bus, s->address);
     if (i2c_start_transfer(s->bus, s->address, read_transfer) != 0) {
         i2c_end_transfer(s->bus);
+        ot_i2c_host_proxy_notify_scl(s);
         ot_i2c_host_proxy_put_nack(s);
         s->parser_state = CMD_I2C_INIT;
     } else {
@@ -369,6 +392,7 @@ static void ot_i2c_host_proxy_init(Object *obj)
 
 static const Property ot_i2c_host_proxy_properties[] = {
     DEFINE_PROP_CHR("chardev", OtI2CHostProxyState, chr),
+    DEFINE_PROP_STRING("scl-pad", OtI2CHostProxyState, scl_pad),
 };
 
 /*

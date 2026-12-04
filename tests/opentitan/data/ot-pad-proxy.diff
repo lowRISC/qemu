@@ -1,0 +1,739 @@
+diff --git a/hw/top_earlgrey/sw/util/qemu.sh b/hw/top_earlgrey/sw/util/qemu.sh
+index b7c13067cb..2095bf55a7 100755
+--- a/hw/top_earlgrey/sw/util/qemu.sh
++++ b/hw/top_earlgrey/sw/util/qemu.sh
+@@ -21,7 +21,7 @@
+ #   - QEMU_LOG: The location QEMU should log to, default /dev/fd/1.
+ #   - QEMU_ICOUNT: The "-icount shift N" value to use, defaults to 6.
+ #   - QEMU_MONITOR: The path to use for the QEMU Monitor Socket.
+-#   - QEMU_GPIO: The path to use for the QEMU GPIO Socket.
++#   - QEMU_PROXY: The path to use for the QEMU Proxy Socket.
+ #   - QEMU_RV_DM_JTAG: The path to use for the RV_DM JTAG TAP Ctrl Socket.
+ #   - QEMU_LC_JTAG: The path to use for the LC_CTRL JTAG TAP Ctrl Socket.
+ 
+@@ -42,7 +42,7 @@ fail() {
+ QEMU_ICOUNT="${QEMU_ICOUNT:-6}"
+ QEMU_LOG="${QEMU_LOG:-/dev/fd/1}"
+ QEMU_MONITOR="${QEMU_MONITOR:-qemu-monitor}"
+-QEMU_GPIO="${QEMU_GPIO:-qemu-gpio.sock}"
++QEMU_PROXY="${QEMU_PROXY:-${QEMU_GPIO:-qemu-proxy.sock}}"
+ QEMU_RV_DM_JTAG="${QEMU_RV_DM_JTAG:-qemu-jtag.sock}"
+ QEMU_LC_JTAG="${QEMU_LC_JTAG:-qemu-jtag-lc-ctrl.sock}"
+ 
+@@ -157,16 +157,15 @@ fail() {
+   "-chardev" "pty,id=i2c0"
+   "-chardev" "pty,id=i2c1"
+   "-chardev" "pty,id=i2c2"
+-  "-device" "ot-i2c_host_proxy,bus=ot-i2c0,chardev=i2c0"
+-  "-device" "ot-i2c_host_proxy,bus=ot-i2c1,chardev=i2c1"
+-  "-device" "ot-i2c_host_proxy,bus=ot-i2c2,chardev=i2c2"
++  "-device" "ot-i2c_host_proxy,bus=ot-i2c0,chardev=i2c0,scl-pad=IOA7"
++  "-device" "ot-i2c_host_proxy,bus=ot-i2c1,chardev=i2c1,scl-pad=IOB10"
++  "-device" "ot-i2c_host_proxy,bus=ot-i2c2,chardev=i2c2,scl-pad=IOB12"
+ 
+-  # Connect GPIO interface to a socket.
+-  "-chardev" "socket,id=gpio,path=${QEMU_GPIO},server=on,wait=off"
+-  "-global" "ot-gpio-eg.chardev=gpio"
++  # Connect Proxy interface to a socket.
++  "-chardev" "socket,id=proxy,path=${QEMU_PROXY},server=on,wait=off"
++  "-global" "ot-proxy.chardev=proxy"
+ 
+-  # Connect USB command & protocol interfaces to PTYs.
+-  "-chardev" "pty,id=usbdev-cmd"
++  # Connect USB protocol interface to PTY.
+   "-chardev" "pty,id=usbdev-host"
+ 
+   # Connect JTAG remote bit-bang for RV_DM & LC_CTRL TAPs to sockets.
+diff --git a/rules/scripts/qemu_test.sh b/rules/scripts/qemu_test.sh
+index e69ee88eb6..857f6d3895 100644
+--- a/rules/scripts/qemu_test.sh
++++ b/rules/scripts/qemu_test.sh
+@@ -68,7 +68,7 @@
+ export QEMU_LOG="qemu.log"
+ export QEMU_PIDFILE="qemu.pid"
+ export QEMU_MONITOR="qemu-monitor"
+-export QEMU_GPIO="qemu-gpio.sock"
++export QEMU_PROXY="qemu-proxy.sock"
+ export QEMU_RV_DM_JTAG="qemu-jtag.sock"
+ export QEMU_LC_JTAG="qemu-jtag-lc-ctrl.sock"
+ 
+@@ -101,7 +101,7 @@ cleanup() {
+     rm -f "$mutable_otp" "$mutable_flash"
+ 
+     # Clean up CharDevs
+-    rm -f "$QEMU_MONITOR" "$QEMU_GPIO" "$QEMU_RV_DM_JTAG" "$QEMU_LC_JTAG"
++    rm -f "$QEMU_MONITOR" "$QEMU_PROXY" "$QEMU_RV_DM_JTAG" "$QEMU_LC_JTAG"
+ 
+     exit "$ret"
+ }
+diff --git a/sw/device/tests/BUILD b/sw/device/tests/BUILD
+index 54c824ab48..bef72c851d 100644
+--- a/sw/device/tests/BUILD
++++ b/sw/device/tests/BUILD
+@@ -4599,11 +4599,6 @@ opentitan_test(
+         test_harness = "//sw/host/tests/chip/usb:usb_harness",
+     ),
+     qemu = qemu_params(
+-        globals = {
+-            # We do not need a full host for this test so just drive VBUS
+-            # in override mode.
+-            "ot-usbdev.vbus-override": "true",
+-        },
+         test_cmd = """
+             --vbus-sense-en=VBUS_SENSE_EN
+             --no-wait-for-usb-device
+@@ -4838,6 +4833,7 @@ opentitan_test(
+     ),
+     qemu = qemu_params(
+         test_cmd = """
++            --vbus-sense-en=VBUS_SENSE_EN
+             --no-wait-for-usb-device
+         """,
+         test_harness = "//sw/host/tests/chip/usb:usb_harness",
+diff --git a/sw/host/opentitanlib/BUILD b/sw/host/opentitanlib/BUILD
+index b42e96945a..871cc5a99a 100644
+--- a/sw/host/opentitanlib/BUILD
++++ b/sw/host/opentitanlib/BUILD
+@@ -218,12 +218,10 @@ rust_library(
+         "src/transport/proxy/mod.rs",
+         "src/transport/proxy/spi.rs",
+         "src/transport/proxy/uart.rs",
+-        "src/transport/qemu/gpio.rs",
+         "src/transport/qemu/i2c.rs",
+         "src/transport/qemu/jtag.rs",
+         "src/transport/qemu/mod.rs",
+         "src/transport/qemu/monitor.rs",
+-        "src/transport/qemu/reset.rs",
+         "src/transport/qemu/spi.rs",
+         "src/transport/qemu/uart.rs",
+         "src/transport/qemu/usbdev.rs",
+diff --git a/sw/host/opentitanlib/src/app/config/opentitan_qemu.json b/sw/host/opentitanlib/src/app/config/opentitan_qemu.json
+index 6460332265..52d6ff53a7 100644
+--- a/sw/host/opentitanlib/src/app/config/opentitan_qemu.json
++++ b/sw/host/opentitanlib/src/app/config/opentitan_qemu.json
+@@ -6,44 +6,49 @@
+   // like the SPI before the ROM has set them up.
+   "reset_delay": "1000ms",
+   "pins": [
+-    // Resetting is done through the monitor on QEMU, but OpenTitanTool
+-    // expects a pin. We map a pin-like interface to ID 255 which can be used
+-    // to send reset commands to QEMU when pulled up and down.
++    // Resetting is done through the POR_N pin via ot_rstmgr.
+     {
+       "name": "RESET",
+-      "alias_of": "255",
+-      "level": true,
+-    },
+-    // VBUS control currently has to go through a special QEMU chardev because
+-    // QEMU does not yet implement a real pinmux.
++      "alias_of": "POR_N",
++      "mode": "PushPull",
++      "level": true,
++    },
++    {
++      "name": "POR_N",
++      "mode": "PushPull",
++      "level": true,
++    },
+     {
+       "name": "VBUS_SENSE_EN",
+-      "alias_of": "254",
++      "alias_of": "IOC7",
++      "mode": "PushPull",
+       "level": false,
+-    },
+-    // NOTE: these pins are actually going directly to GPIOs, not through pins.
+-    // This is okay for straps which have a fixed GPIO, but should not be used
+-    // for muxed GPIOs.
++      "pull_mode": "PullDown",
++    },
++    {
++      "name": "VBUS_SENSE",
++      "alias_of": "IOC7",
++    },
+     {
+       "name": "SW_STRAP0",
+       "mode": "PushPull",
+       "level": false,
+       "pull_mode": "None",
+-      "alias_of": "22"
++      "alias_of": "IOC0"
+     },
+     {
+       "name": "SW_STRAP1",
+       "mode": "PushPull",
+       "level": false,
+       "pull_mode": "None",
+-      "alias_of": "23"
++      "alias_of": "IOC1"
+     },
+     {
+       "name": "SW_STRAP2",
+       "mode": "PushPull",
+       "level": false,
+       "pull_mode": "None",
+-      "alias_of": "24"
++      "alias_of": "IOC2"
+     },
+   ],
+   "strappings": [
+@@ -52,6 +57,7 @@
+       "pins": [
+         {
+           "name": "RESET",
++          "mode": "PushPull",
+           "level": false
+         }
+       ]
+diff --git a/sw/host/opentitanlib/src/transport/proxy/mod.rs b/sw/host/opentitanlib/src/transport/proxy/mod.rs
+index 543e821671..3e2ee5e07a 100644
+--- a/sw/host/opentitanlib/src/transport/proxy/mod.rs
++++ b/sw/host/opentitanlib/src/transport/proxy/mod.rs
+@@ -10,6 +10,8 @@
+ use std::io::{BufWriter, ErrorKind, Read, Write};
+ use std::net::{TcpStream, ToSocketAddrs};
+ use std::os::unix::io::AsRawFd;
++use std::os::unix::net::UnixStream;
++use std::path::Path;
+ use std::rc::Rc;
+ use std::time::Duration;
+ use thiserror::Error;
+@@ -44,6 +46,62 @@ pub enum ProxyError {
+ }
+ impl_serializable_error!(ProxyError);
+ 
++/// Underlying stream for Proxy connection (TCP or Unix domain socket).
++enum ProxyStream {
++    Tcp(TcpStream),
++    Unix(UnixStream),
++}
++
++impl Read for ProxyStream {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        match self {
++            Self::Tcp(s) => s.read(buf),
++            Self::Unix(s) => s.read(buf),
++        }
++    }
++}
++
++impl Write for ProxyStream {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        match self {
++            Self::Tcp(s) => s.write(buf),
++            Self::Unix(s) => s.write(buf),
++        }
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        match self {
++            Self::Tcp(s) => s.flush(),
++            Self::Unix(s) => s.flush(),
++        }
++    }
++}
++
++impl AsRawFd for ProxyStream {
++    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
++        match self {
++            Self::Tcp(s) => s.as_raw_fd(),
++            Self::Unix(s) => s.as_raw_fd(),
++        }
++    }
++}
++
++impl ProxyStream {
++    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
++        match self {
++            Self::Tcp(s) => s.set_read_timeout(timeout),
++            Self::Unix(s) => s.set_read_timeout(timeout),
++        }
++    }
++
++    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
++        match self {
++            Self::Tcp(s) => s.set_nonblocking(nonblocking),
++            Self::Unix(s) => s.set_nonblocking(nonblocking),
++        }
++    }
++}
++
+ /// Implementation of the Transport trait backed by connection to a remote OpenTitan tool
+ /// session process.
+ pub struct Proxy {
+@@ -51,7 +109,7 @@ pub struct Proxy {
+ }
+ 
+ impl Proxy {
+-    /// Establish connection with a running session process.
++    /// Establish connection with a running session process over TCP.
+     pub fn open(host: Option<&str>, port: u16) -> Result<Self> {
+         let host = host.unwrap_or("localhost");
+         let addr = ToSocketAddrs::to_socket_addrs(&(host, port))
+@@ -62,7 +120,24 @@ pub fn open(host: Option<&str>, port: u16) -> Result<Self> {
+             .map_err(|e| TransportError::ProxyConnectError(addr.to_string(), e.to_string()))?;
+         Ok(Self {
+             inner: Rc::new(Inner {
+-                conn: RefCell::new(conn),
++                conn: RefCell::new(ProxyStream::Tcp(conn)),
++                uarts: RefCell::new(HashMap::new()),
++                uart_channel_map: RefCell::new(HashMap::new()),
++                recv_buf: RefCell::new(Vec::new()),
++                nonblocking_help_enabled: Cell::new(false),
++            }),
++        })
++    }
++
++    /// Establish connection with a running session process or QEMU pad ring over a Unix domain socket.
++    pub fn open_unix(path: impl AsRef<Path>) -> Result<Self> {
++        let path = path.as_ref();
++        let conn = UnixStream::connect(path).map_err(|e| {
++            TransportError::ProxyConnectError(path.display().to_string(), e.to_string())
++        })?;
++        Ok(Self {
++            inner: Rc::new(Inner {
++                conn: RefCell::new(ProxyStream::Unix(conn)),
+                 uarts: RefCell::new(HashMap::new()),
+                 uart_channel_map: RefCell::new(HashMap::new()),
+                 recv_buf: RefCell::new(Vec::new()),
+@@ -79,7 +154,7 @@ struct UartRecord {
+ }
+ 
+ struct Inner {
+-    conn: RefCell<TcpStream>,
++    conn: RefCell<ProxyStream>,
+     pub uarts: RefCell<HashMap<String, UartRecord>>,
+     uart_channel_map: RefCell<HashMap<u32, String>>,
+     recv_buf: RefCell<Vec<u8>>,
+@@ -133,8 +208,8 @@ fn process_async_data(&self, channel: u32, msg: AsyncMessage) -> Result<()> {
+ 
+     /// Send a one-line JSON encoded requests, terminated with one newline.
+     fn send_json_request(&self, req: Request) -> Result<()> {
+-        let conn: &mut std::net::TcpStream = &mut self.conn.borrow_mut();
+-        let mut writer = BufWriter::new(conn);
++        let mut conn = self.conn.borrow_mut();
++        let mut writer = BufWriter::new(&mut *conn);
+         serde_json::to_writer(&mut writer, &Message::Req(req))?;
+         writer.write_all(b"\n")?;
+         writer.flush()?;
+@@ -376,7 +451,7 @@ pub struct ProxyNonblockingHelp {
+ 
+ impl NonblockingHelp for ProxyNonblockingHelp {
+     fn register_nonblocking_help(&self, registry: &mio::Registry, token: mio::Token) -> Result<()> {
+-        let conn: &mut std::net::TcpStream = &mut self.inner.conn.borrow_mut();
++        let conn = self.inner.conn.borrow();
+         registry.register(
+             &mut mio::unix::SourceFd(&conn.as_raw_fd()),
+             token,
+@@ -390,3 +465,46 @@ fn nonblocking_help(&self) -> Result<()> {
+             .poll_for_async_data(Some(Duration::from_millis(0)))
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::BufRead;
++    use std::os::unix::net::UnixListener;
++
++    #[test]
++    fn test_proxy_open_unix() -> Result<()> {
++        let sock_path = std::env::temp_dir().join(format!(
++            "opentitanlib_test_proxy_{}_{}.sock",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)?
++                .as_nanos()
++        ));
++        let _ = std::fs::remove_file(&sock_path);
++        let listener = UnixListener::bind(&sock_path)?;
++
++        let server_thread = std::thread::spawn(move || -> Result<()> {
++            let (stream, _) = listener.accept()?;
++            let mut reader = std::io::BufReader::new(stream);
++            let mut line = String::new();
++            reader.read_line(&mut line)?;
++            let mut stream = reader.into_inner();
++            let resp = Message::Res(Ok(Response::GetCapabilities(Capabilities::new(
++                Capability::empty(),
++            ))));
++            let mut writer = std::io::BufWriter::new(&mut stream);
++            serde_json::to_writer(&mut writer, &resp)?;
++            writer.write_all(b"\n")?;
++            writer.flush()?;
++            Ok(())
++        });
++
++        let proxy = Proxy::open_unix(&sock_path)?;
++        let caps = proxy.capabilities()?;
++        assert!(caps.capabilities.contains(Capability::PROXY));
++        server_thread.join().unwrap()?;
++        let _ = std::fs::remove_file(&sock_path);
++        Ok(())
++    }
++}
+diff --git a/sw/host/opentitanlib/src/transport/qemu/mod.rs b/sw/host/opentitanlib/src/transport/qemu/mod.rs
+index ec78cd4061..3ad43b886c 100644
+--- a/sw/host/opentitanlib/src/transport/qemu/mod.rs
++++ b/sw/host/opentitanlib/src/transport/qemu/mod.rs
+@@ -2,11 +2,9 @@ pub mod gpio;
+ // Licensed under the Apache License, Version 2.0, see LICENSE for details.
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-pub mod gpio;
+ pub mod i2c;
+ pub mod jtag;
+ pub mod monitor;
+-pub mod reset;
+ pub mod spi;
+ pub mod uart;
+ pub mod usbdev;
+@@ -15,38 +13,30 @@ pub mod usbdev;
+ use std::collections::HashMap;
+ use std::path::PathBuf;
+ use std::rc::Rc;
+-use std::str::FromStr;
+ use std::thread;
+ use std::time::Duration;
+ 
+-use anyhow::{Context, bail};
++use anyhow::Context;
+ 
+ use crate::backend::qemu::QemuOpts;
+-use crate::io::gpio::{GpioError, GpioPin};
++use crate::io::gpio::{GpioMonitoring, GpioPin};
+ use crate::io::jtag::{JtagChain, JtagParams};
+ use crate::io::uart::Uart;
+ use crate::io::usb::UsbContext;
+ use crate::transport::Bus;
+ use crate::transport::Target;
+ use crate::transport::common::uart::SerialPortUart;
+-use crate::transport::qemu::gpio::{QemuGpio, QemuGpioPin};
++use crate::transport::proxy::Proxy;
+ use crate::transport::qemu::i2c::QemuI2c;
+ use crate::transport::qemu::jtag::QemuJtag;
+ use crate::transport::qemu::monitor::{Chardev, ChardevKind, Monitor};
+-use crate::transport::qemu::reset::QemuReset;
+ use crate::transport::qemu::spi::QemuSpi;
+ use crate::transport::qemu::uart::QemuUart;
+-use crate::transport::qemu::usbdev::{QemuUsbHost, QemuVbusSense};
++use crate::transport::qemu::usbdev::QemuUsbHost;
+ use crate::transport::{
+     Capabilities, Capability, Transport, TransportError, TransportInterfaceType,
+ };
+ 
+-/// ID of the fake pin we use to model resets.
+-const QEMU_RESET_PIN_IDX: u8 = u8::MAX;
+-/* Until we have a more complete model of the pinmux, we need to model this
+- * MIO directly. */
+-const QEMU_VBUS_SENSE_PIN_IDX: u8 = u8::MAX - 1;
+-
+ /// Baudrate for QEMU's consoles. These are PTYs so it currently doesn't matter,
+ /// but we must use a non-zero value because the pacing calculations divide by
+ /// this number.
+@@ -57,9 +47,6 @@ pub struct Qemu {
+     /// Connection to the QEMU monitor which can control the emulator.
+     pub monitor: Rc<RefCell<Monitor>>,
+ 
+-    /// Reset pin (actually goes via the `monitor`).
+-    reset: Rc<dyn GpioPin>,
+-
+     /// Console UART.
+     uarts: HashMap<String, Rc<dyn Uart>>,
+ 
+@@ -69,11 +56,8 @@ pub struct Qemu {
+     /// I2C devices.
+     i2cs: HashMap<String, Rc<dyn Bus>>,
+ 
+-    /// GPIO pins (not including reset pin).
+-    gpio: Option<Rc<RefCell<QemuGpio>>>,
+-
+-    /// VBUS sense pin (actually goes via the `usbdev-cmd` chardev).
+-    vbus_sense: Option<Rc<dyn GpioPin>>,
++    /// Proxy client connected to QEMU Pad Ring socket for GPIO and monitoring.
++    proxy: Option<Rc<Proxy>>,
+ 
+     /// USB host TTY port name (`usbdev-host` chardev).
+     usb_host_tty: Option<String>,
+@@ -147,28 +131,6 @@ fn find_chardev<'a>(chardevs: &'a [Chardev], id: &str) -> Option<&'a ChardevKind
+             );
+         }
+ 
+-        // USBDEV control:
+-        let vbus_sense = match find_chardev(&chardevs, "usbdev-cmd") {
+-            Some(ChardevKind::Pty { path }) => {
+-                let path = options
+-                    .device_path("usbdev-cmd")
+-                    .unwrap_or(path.to_path_buf());
+-                let tty = serialport::new(
+-                    path.to_str().context("TTY path not UTF8")?,
+-                    CONSOLE_BAUDRATE,
+-                )
+-                .open_native()
+-                .context("failed to open QEMU usbdev-cmd PTY")?;
+-
+-                let vbus_sense: Rc<dyn GpioPin> = Rc::new(QemuVbusSense::new(tty));
+-                Some(vbus_sense)
+-            }
+-            _ => {
+-                log::info!("could not find pty chardev with id=usbdev, skipping USBDEV");
+-                None
+-            }
+-        };
+-
+         // USBDEV host:
+         let usb_host_tty = match find_chardev(&chardevs, "usbdev-host") {
+             Some(ChardevKind::Pty { path }) => {
+@@ -235,16 +197,19 @@ fn find_chardev<'a>(chardevs: &'a [Chardev], id: &str) -> Option<&'a ChardevKind
+             );
+         }
+ 
+-        // If there's a chardev called `gpio`, configure it as a PTY and use as the GPIO pins.
+-        let gpio = match find_chardev(&chardevs, "gpio") {
+-            Some(ChardevKind::Socket { path }) => {
+-                let path = options.device_path("gpio").unwrap_or(path.to_path_buf());
+-                let gpio = QemuGpio::new(path).context("failed to connect to QEMU GPIO Socket")?;
+-                let gpio = Rc::new(RefCell::new(gpio));
+-                Some(gpio)
++        // If there's a chardev called `proxy` (or legacy `gpio`), connect via Proxy over the Unix domain socket.
++        let proxy_chardev = find_chardev(&chardevs, "proxy")
++            .map(|k| ("proxy", k))
++            .or_else(|| find_chardev(&chardevs, "gpio").map(|k| ("gpio", k)));
++        let proxy = match proxy_chardev {
++            Some((id, ChardevKind::Socket { path })) => {
++                let path = options.device_path(id).unwrap_or(path.to_path_buf());
++                let proxy =
++                    Proxy::open_unix(&path).context("failed to connect to QEMU Proxy socket")?;
++                Some(Rc::new(proxy))
+             }
+             _ => {
+-                log::info!("could not find socket chardev with id=gpio, GPIO support disabled");
++                log::info!("could not find socket chardev with id=proxy, Proxy support disabled");
+                 None
+             }
+         };
+@@ -275,25 +240,26 @@ fn find_chardev<'a>(chardevs: &'a [Chardev], id: &str) -> Option<&'a ChardevKind
+             }
+         };
+ 
+-        // Resetting is done over the monitor, but we model it like a pin to enable strapping it.
+-        let reset = QemuReset::new(Rc::clone(&monitor));
+-        let reset = Rc::new(reset);
+-
+         // QEMU polls once per second to see if PTYs have been connected to. We must wait that
+         // full second to be sure that QEMU is watching all of them.
+         thread::sleep(Duration::from_secs(1));
+ 
++        // If QEMU was started paused with `-S` (`prelaunch`), resume it now that all
++        // chardevs and sockets are connected. Leave other paused states (e.g. `paused`
++        // from `POR_N` assertion or GDB) untouched.
++        if monitor.borrow_mut().query_status()?.status == "prelaunch" {
++            monitor.borrow_mut().cont()?;
++        }
++
+         Ok(Qemu {
+             monitor,
+-            reset,
+             uarts,
+-            vbus_sense,
+             usb_host_tty,
+             usb_host: RefCell::new(None),
+             log,
+             spi,
+             i2cs,
+-            gpio,
++            proxy,
+             jtag_rv_dm_sock,
+             jtag_lc_ctrl_sock,
+         })
+@@ -302,10 +268,10 @@ fn find_chardev<'a>(chardevs: &'a [Chardev], id: &str) -> Option<&'a ChardevKind
+ 
+ impl Transport for Qemu {
+     fn capabilities(&self) -> anyhow::Result<Capabilities> {
+-        // We have to unconditionally claim to support GPIO because of the reset
+-        // pin which actually goes via the monitor. Attempting to use a non-reset
+-        // GPIO pin in `.gpio_pin` will cause an error if GPIO isn't connected.
+-        let mut cap = Capability::GPIO;
++        let mut cap = Capability::empty();
++        if self.proxy.is_some() {
++            cap |= Capability::GPIO | Capability::GPIO_MONITORING;
++        }
+ 
+         if !self.uarts.is_empty() || self.log.is_some() {
+             cap |= Capability::UART;
+@@ -355,27 +321,17 @@ fn i2c(&self, instance: &str) -> anyhow::Result<Rc<dyn Bus>> {
+     }
+ 
+     fn gpio_pin(&self, instance: &str) -> anyhow::Result<Rc<dyn GpioPin>> {
+-        let pin = u8::from_str(instance).with_context(|| format!("can't convert {instance:?}"))?;
+-
+-        if pin < 32 {
+-            let Some(ref gpio) = self.gpio else {
+-                bail!("GPIO interface not connected");
+-            };
+-
+-            let mut gpio = gpio.borrow_mut();
+-            let gpio = gpio
+-                .pins
+-                .entry(pin)
+-                .or_insert_with(|| QemuGpioPin::new(Rc::clone(self.gpio.as_ref().unwrap()), pin));
+-
+-            Ok(Rc::clone(gpio))
+-        } else if pin == QEMU_RESET_PIN_IDX {
+-            Ok(Rc::clone(&self.reset))
+-        } else if pin == QEMU_VBUS_SENSE_PIN_IDX && self.vbus_sense.is_some() {
+-            Ok(Rc::clone(self.vbus_sense.as_ref().unwrap()))
+-        } else {
+-            Err(GpioError::InvalidPinNumber(pin).into())
+-        }
++        self.proxy
++            .as_ref()
++            .context("GPIO interface not connected")?
++            .gpio_pin(instance)
++    }
++
++    fn gpio_monitoring(&self) -> anyhow::Result<Rc<dyn GpioMonitoring>> {
++        self.proxy
++            .as_ref()
++            .context("GPIO interface not connected")?
++            .gpio_monitoring()
+     }
+ 
+     fn spi(&self, _instance: &str) -> anyhow::Result<Rc<dyn Target>> {
+diff --git a/sw/host/opentitanlib/src/transport/qemu/monitor.rs b/sw/host/opentitanlib/src/transport/qemu/monitor.rs
+index 1fc6830cdd..90d630114e 100644
+--- a/sw/host/opentitanlib/src/transport/qemu/monitor.rs
++++ b/sw/host/opentitanlib/src/transport/qemu/monitor.rs
+@@ -102,6 +102,14 @@ pub fn quit(&mut self) -> anyhow::Result<()> {
+         Ok(())
+     }
+ 
++    /// Query the current VM run state.
++    pub fn query_status(&mut self) -> anyhow::Result<StatusInfo> {
++        let response = self.send_cmd("query-status", None)?;
++        let status: StatusInfo =
++            serde_json::from_value(response).context("failed to parse status")?;
++        Ok(status)
++    }
++
+     /// List the IDs of the currently configured `chardev`s.
+     pub fn query_chardevs(&mut self) -> anyhow::Result<Vec<Chardev>> {
+         let response = self.send_cmd("query-chardev", None)?;
+@@ -281,6 +289,13 @@ struct QemuVersion {
+     micro: usize,
+ }
+ 
++/// Response from QEMU's `query-status` describing the VM run state.
++#[derive(Clone, Debug, Deserialize)]
++pub struct StatusInfo {
++    pub running: bool,
++    pub status: String,
++}
++
+ /// Response from QEMU's `query-chardev` describing a character device.
+ #[derive(Debug, Deserialize)]
+ struct ChardevJson {
+diff --git a/sw/host/opentitanlib/src/transport/qemu/usbdev.rs b/sw/host/opentitanlib/src/transport/qemu/usbdev.rs
+index c3a782380a..6c27fbca78 100644
+--- a/sw/host/opentitanlib/src/transport/qemu/usbdev.rs
++++ b/sw/host/opentitanlib/src/transport/qemu/usbdev.rs
+@@ -5,7 +5,6 @@
+ use anyhow::{Context, anyhow};
+ use num_enum::{IntoPrimitive, TryFromPrimitive};
+ use serialport::TTYPort;
+-use std::cell::{Cell, RefCell};
+ use std::collections::HashMap;
+ use std::io::{Read, Write};
+ use std::sync::mpsc;
+@@ -14,65 +13,8 @@ pub struct QemuVbusSense {
+ use thiserror::Error;
+ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian};
+ 
+-use crate::io::gpio::{GpioPin, PinMode, PullMode};
+ use crate::io::usb::{UsbContext as OtUsbContext, UsbDevice, desc};
+ 
+-/// Pin-like interface for controlling USB VBUS.
+-pub struct QemuVbusSense {
+-    pub usbdev: RefCell<TTYPort>,
+-    pub asserted: Cell<bool>,
+-}
+-
+-impl QemuVbusSense {
+-    pub fn new(usbdev: TTYPort) -> QemuVbusSense {
+-        QemuVbusSense {
+-            usbdev: RefCell::new(usbdev),
+-            asserted: Cell::new(false),
+-        }
+-    }
+-}
+-
+-impl GpioPin for QemuVbusSense {
+-    fn read(&self) -> anyhow::Result<bool> {
+-        Ok(self.asserted.get())
+-    }
+-
+-    fn write(&self, value: bool) -> anyhow::Result<()> {
+-        if value == self.asserted.get() {
+-            return Ok(());
+-        }
+-
+-        let cmd = if value { "vbus_on" } else { "vbus_off" };
+-        writeln!(*self.usbdev.borrow_mut(), "{}", cmd)?;
+-
+-        self.asserted.set(value);
+-
+-        Ok(())
+-    }
+-
+-    fn set_mode(&self, _mode: PinMode) -> anyhow::Result<()> {
+-        Ok(())
+-    }
+-
+-    fn set_pull_mode(&self, _mode: PullMode) -> anyhow::Result<()> {
+-        Ok(())
+-    }
+-
+-    fn set(
+-        &self,
+-        _mode: Option<PinMode>,
+-        value: Option<bool>,
+-        _pull: Option<PullMode>,
+-        _analog_value: Option<f32>,
+-    ) -> anyhow::Result<()> {
+-        if let Some(value) = value {
+-            return self.write(value);
+-        }
+-
+-        Ok(())
+-    }
+-}
+-
+ /// Standard USB mask for EP IN in Setup packets.
+ const USBDEV_TRANSFER_EP_IN: u8 = 1 << 7;
+ 
+diff --git a/sw/host/penetrationtests/python/util/qemu.py b/sw/host/penetrationtests/python/util/qemu.py
+index 5164ffccda..85ccbaf198 100644
+--- a/sw/host/penetrationtests/python/util/qemu.py
++++ b/sw/host/penetrationtests/python/util/qemu.py
+@@ -18,10 +18,17 @@ class QemuMonitor:
+ class QemuMonitor:
+     """QMP monitor and GPIO socket controller for OpenTitan QEMU."""
+ 
+-    # SW_STRAP_MASK = bits 24..22 (0x01c00000); invert for data_bi = 0xfe3fffff
+-    # SW_STRAP_RMA_ENTRY = GPIO24=1, GPIO23=1, GPIO22=0 (0x01800000)
+-    GPIO_RMA_STRAP_SET_CMD = b"M:fe3fffff\nI:01800000\n"
+-    GPIO_RMA_STRAP_CLR_CMD = b"M:ffffffff\nI:00000000\n"
++    # SW_STRAP_RMA_ENTRY = IOC2=1, IOC1=1, IOC0=0 via Proxy MultiSet
++    GPIO_RMA_STRAP_SET_CMD = (
++        b'{"Req":{"Gpio":{"id":"IOC0","command":{"MultiSet":{"mode":"PushPull","value":false,"pull":null,"analog_value":null}}}}}\n'
++        b'{"Req":{"Gpio":{"id":"IOC1","command":{"MultiSet":{"mode":"PushPull","value":true,"pull":null,"analog_value":null}}}}}\n'
++        b'{"Req":{"Gpio":{"id":"IOC2","command":{"MultiSet":{"mode":"PushPull","value":true,"pull":null,"analog_value":null}}}}}\n'
++    )
++    GPIO_RMA_STRAP_CLR_CMD = (
++        b'{"Req":{"Gpio":{"id":"IOC0","command":{"MultiSet":{"mode":"Input","value":false,"pull":null,"analog_value":null}}}}}\n'
++        b'{"Req":{"Gpio":{"id":"IOC1","command":{"MultiSet":{"mode":"Input","value":false,"pull":null,"analog_value":null}}}}}\n'
++        b'{"Req":{"Gpio":{"id":"IOC2","command":{"MultiSet":{"mode":"Input","value":false,"pull":null,"analog_value":null}}}}}\n'
++    )
+ 
+     def __init__(self, monitor_path=None, gpio_path=None):
+         self.monitor_path = monitor_path or os.environ.get("QEMU_MONITOR", "qemu-monitor")
