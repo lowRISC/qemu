@@ -449,6 +449,7 @@ typedef struct {
     unsigned can_receive;
     unsigned transfer_size;
     unsigned reg;
+    uint32_t addr;
     unsigned locality;
     bool read;
     bool should_sw_handle;
@@ -800,6 +801,7 @@ static void ot_spi_device_clear_modes(OtSPIDeviceState *s)
     tpm->transfer_size = 0u;
     tpm->read = false;
     tpm->reg = 0u;
+    tpm->addr = 0u;
     tpm->opcode = 0u;
     tpm->locality = 0u;
     tpm->write_buffer = &((uint8_t *)s->sram)[SPI_SRAM_TPM_WRITE_OFFSET];
@@ -2856,6 +2858,7 @@ static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
     g_assert(size == 3u);
     SpiDeviceTpm *tpm = &s->tpm;
     tpm->reg = buf[1u] << 8u | buf[2u];
+    tpm->addr = (buf[0u] << 16u) | tpm->reg;
     tpm->locality = tpm->reg >> 12u;
 
     tpm->can_receive = 1u;
@@ -2873,7 +2876,7 @@ static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
      */
     if (tpm->read && tpm->should_sw_handle) {
         s->tpm_regs[R_TPM_CMD_ADDR] =
-            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->reg;
+            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
         s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
         s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
         ot_spi_device_update_irqs(s);
@@ -2891,7 +2894,7 @@ static void ot_spi_device_tpm_write_state(OtSPIDeviceState *s,
     if (tpm->write_pos >= tpm->transfer_size) {
         tpm->state = SPI_TPM_IDLE;
         s->tpm_regs[R_TPM_CMD_ADDR] =
-            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->reg;
+            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
         s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
         s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
         ot_spi_device_update_irqs(s);
