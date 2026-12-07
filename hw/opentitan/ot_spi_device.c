@@ -453,6 +453,8 @@ typedef struct {
     unsigned locality;
     bool read;
     bool should_sw_handle;
+    bool rdfifo_sync_clr;
+    bool rdfifo_cmd_pending;
 } SpiDeviceTpm;
 
 typedef struct {
@@ -804,6 +806,8 @@ static void ot_spi_device_clear_modes(OtSPIDeviceState *s)
     tpm->addr = 0u;
     tpm->opcode = 0u;
     tpm->locality = 0u;
+    tpm->rdfifo_sync_clr = true;
+    tpm->rdfifo_cmd_pending = false;
     tpm->write_buffer = &((uint8_t *)s->sram)[SPI_SRAM_TPM_WRITE_OFFSET];
     fifo8_reset(&tpm->rdfifo);
 
@@ -1052,6 +1056,17 @@ static void ot_spi_device_release(OtSPIDeviceState *s)
     }
 
     s->committed_flash_status = s->spi_regs[R_FLASH_STATUS];
+
+    if (!s->tpm.rdfifo_sync_clr) {
+        s->tpm.rdfifo_sync_clr = true;
+        fifo8_reset(&s->tpm.rdfifo);
+        if (s->tpm.rdfifo_cmd_pending) {
+            s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_RDFIFO_ABORTED_MASK;
+            s->tpm.rdfifo_cmd_pending = false;
+        }
+        s->spi_regs[R_INTR_STATE] |= INTR_TPM_RDFIFO_CMD_END_MASK;
+        update_irq = true;
+    }
 
     if (update_irq) {
         ot_spi_device_update_irqs(s);
@@ -2462,9 +2477,17 @@ ot_spi_device_tpm_regs_read(void *opaque, hwaddr addr, unsigned size)
 
     switch (reg) {
     case R_TPM_CMD_ADDR:
-        s->tpm_regs[R_TPM_STATUS] &= ~R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
-        s->spi_regs[R_INTR_STATE] &= ~INTR_TPM_HEADER_NOT_EMPTY_MASK;
-        ot_spi_device_update_irqs(s);
+        if (s->tpm_regs[R_TPM_STATUS] & R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK) {
+            s->tpm_regs[R_TPM_STATUS] &= ~(R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK |
+                                           R_TPM_STATUS_RDFIFO_ABORTED_MASK);
+            s->spi_regs[R_INTR_STATE] &= ~INTR_TPM_HEADER_NOT_EMPTY_MASK;
+            if ((s->tpm_regs[R_TPM_CMD_ADDR] >>
+                 (R_TPM_CMD_ADDR_CMD_SHIFT + TPM_OPCODE_READ_BIT)) &
+                1u) {
+                s->tpm.rdfifo_sync_clr = false;
+            }
+            ot_spi_device_update_irqs(s);
+        }
         /* fall through*/
     case R_TPM_STATUS:
     case R_TPM_CFG:
@@ -2845,6 +2868,7 @@ static void ot_spi_device_tpm_idle_state(OtSPIDeviceState *s,
     SpiDeviceTpm *tpm = &s->tpm;
     fifo8_reset(&tpm->rdfifo);
     tpm->write_pos = 0u;
+    tpm->rdfifo_cmd_pending = false;
     tpm->opcode = buf[0u];
     tpm->read = tpm->opcode >> TPM_OPCODE_READ_BIT;
     tpm->transfer_size = (tpm->opcode & TPM_OPCODE_SIZE_MASK) + 1u;
@@ -2879,6 +2903,7 @@ static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
             (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
         s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
         s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
+        tpm->rdfifo_cmd_pending = true;
         ot_spi_device_update_irqs(s);
     }
 
@@ -2908,6 +2933,7 @@ static void ot_spi_device_tpm_read_state(OtSPIDeviceState *s, unsigned size,
     SpiDeviceTpm *tpm = &s->tpm;
     g_assert(fifo8_pop_buf(&tpm->rdfifo, tx_buf, size) == size);
     tpm->state = SPI_TPM_IDLE;
+    tpm->rdfifo_cmd_pending = false;
 }
 
 static void ot_spi_device_tpm_read_hw_state(OtSPIDeviceState *s, unsigned size,
