@@ -2895,7 +2895,8 @@ static void ot_spi_device_tpm_write_state(OtSPIDeviceState *s,
         tpm->state = SPI_TPM_IDLE;
         s->tpm_regs[R_TPM_CMD_ADDR] =
             (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
-        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
+        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK |
+                                     R_TPM_STATUS_WRFIFO_PENDING_MASK;
         s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
         ot_spi_device_update_irqs(s);
     }
