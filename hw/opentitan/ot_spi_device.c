@@ -1068,6 +1068,11 @@ static void ot_spi_device_release(OtSPIDeviceState *s)
         update_irq = true;
     }
 
+    if (s->tpm.state != SPI_TPM_IDLE) {
+        s->tpm.state = SPI_TPM_IDLE;
+        s->tpm.can_receive = 1u;
+    }
+
     if (update_irq) {
         ot_spi_device_update_irqs(s);
     }
