@@ -2881,6 +2881,23 @@ static void ot_spi_device_tpm_idle_state(OtSPIDeviceState *s,
     tpm->can_receive = 3u;
 }
 
+static void ot_spi_device_tpm_push_cmdaddr(OtSPIDeviceState *s)
+{
+    SpiDeviceTpm *tpm = &s->tpm;
+
+    if (tpm->read) {
+        fifo8_reset(&tpm->rdfifo);
+        tpm->rdfifo_cmd_pending = true;
+    } else {
+        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_WRFIFO_PENDING_MASK;
+    }
+    s->tpm_regs[R_TPM_CMD_ADDR] =
+        (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
+    s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
+    s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
+    ot_spi_device_update_irqs(s);
+}
+
 static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
                                          const uint8_t *buf, unsigned size)
 {
@@ -2899,20 +2916,30 @@ static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
     }
 
     /*
-     * When a read command is handled by software, immediately update
-     * TPM_CMD_ADDR and signal software to fill the FIFO. Return-by-HW
-     * register reads do not update TPM_CMD_ADDR or signal software.
+     * Per spi_tpm.sv StAddr:
+     * - SW-handled reads only push TPM_CMD_ADDR if it is currently empty
+     *   (otherwise defer to SPI_TPM_WAIT) and always wait for SW to fill
+     *   the read FIFO.
+     * - Return-by-HW reads go directly to SPI_TPM_START_BYTE.
+     * - Writes go directly to SPI_TPM_START_BYTE when both CMDADDR and
+     *   WRFIFO are free; otherwise stall in SPI_TPM_WAIT.
      */
-    if (tpm->read && tpm->should_sw_handle) {
-        s->tpm_regs[R_TPM_CMD_ADDR] =
-            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
-        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
-        s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
-        tpm->rdfifo_cmd_pending = true;
-        ot_spi_device_update_irqs(s);
+    if (tpm->read) {
+        if (tpm->should_sw_handle) {
+            if (!(s->tpm_regs[R_TPM_STATUS] &
+                  R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK)) {
+                ot_spi_device_tpm_push_cmdaddr(s);
+            }
+            tpm->state = SPI_TPM_WAIT;
+        } else {
+            tpm->state = SPI_TPM_START_BYTE;
+        }
+    } else if (s->tpm_regs[R_TPM_STATUS] & (R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK |
+                                            R_TPM_STATUS_WRFIFO_PENDING_MASK)) {
+        tpm->state = SPI_TPM_WAIT;
+    } else {
+        tpm->state = SPI_TPM_START_BYTE;
     }
-
-    tpm->state = tpm->should_sw_handle ? SPI_TPM_WAIT : SPI_TPM_START_BYTE;
 }
 
 static void ot_spi_device_tpm_write_state(OtSPIDeviceState *s,
@@ -2923,12 +2950,7 @@ static void ot_spi_device_tpm_write_state(OtSPIDeviceState *s,
     tpm->write_pos += size;
     if (tpm->write_pos >= tpm->transfer_size) {
         tpm->state = SPI_TPM_IDLE;
-        s->tpm_regs[R_TPM_CMD_ADDR] =
-            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
-        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK |
-                                     R_TPM_STATUS_WRFIFO_PENDING_MASK;
-        s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
-        ot_spi_device_update_irqs(s);
+        ot_spi_device_tpm_push_cmdaddr(s);
     }
 }
 
@@ -2955,7 +2977,21 @@ static void ot_spi_device_tpm_read_hw_state(OtSPIDeviceState *s, unsigned size,
 static void ot_spi_device_tpm_wait_state(OtSPIDeviceState *s)
 {
     SpiDeviceTpm *tpm = &s->tpm;
-    if (!tpm->read || (fifo8_num_used(&tpm->rdfifo) >= tpm->transfer_size)) {
+    bool cmdaddr_busy =
+        (s->tpm_regs[R_TPM_STATUS] & R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK) != 0u;
+    bool wrfifo_busy =
+        (s->tpm_regs[R_TPM_STATUS] & R_TPM_STATUS_WRFIFO_PENDING_MASK) != 0u;
+
+    if (tpm->read) {
+        if (!tpm->rdfifo_cmd_pending && !cmdaddr_busy) {
+            ot_spi_device_tpm_push_cmdaddr(s);
+            cmdaddr_busy = true;
+        }
+        if (tpm->rdfifo_cmd_pending && !cmdaddr_busy &&
+            (fifo8_num_used(&tpm->rdfifo) >= tpm->transfer_size)) {
+            tpm->state = SPI_TPM_START_BYTE;
+        }
+    } else if (!cmdaddr_busy && !wrfifo_busy) {
         tpm->state = SPI_TPM_START_BYTE;
     }
 }
