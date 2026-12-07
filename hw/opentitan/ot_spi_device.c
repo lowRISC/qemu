@@ -244,6 +244,7 @@ REG32(TPM_READ_FIFO, 0x34u)
  */
 #define SPI_BUS_FLASH_READ_DELAY_NS 10000000
 #define SPI_BUS_FLASH_POLL_DELAY_NS 500000
+#define SPI_BUS_TPM_PACE_DELAY_NS   100000
 
 /*
  * Memory layout extracted from the documentation:
@@ -446,6 +447,7 @@ typedef struct {
     unsigned write_pos;
     unsigned len;
     Fifo8 rdfifo;
+    QEMUTimer *pace_timer;
     unsigned can_receive;
     unsigned transfer_size;
     unsigned reg;
@@ -798,6 +800,7 @@ static void ot_spi_device_clear_modes(OtSPIDeviceState *s)
     memset(f->buffer, 0u, SPI_FLASH_BUFFER_SIZE);
 
     SpiDeviceTpm *tpm = &s->tpm;
+    timer_del(tpm->pace_timer);
     tpm->state = SPI_TPM_IDLE;
     tpm->can_receive = 1u;
     tpm->transfer_size = 0u;
@@ -928,6 +931,26 @@ ot_spi_device_flash_pace_spibus_ns(OtSPIDeviceState *s, int64_t delay_ns)
 static void ot_spi_device_flash_pace_spibus(OtSPIDeviceState *s)
 {
     ot_spi_device_flash_pace_spibus_ns(s, SPI_BUS_FLASH_READ_DELAY_NS);
+}
+
+static bool ot_spi_device_tpm_is_cmd_end_blocking(const OtSPIDeviceState *s)
+{
+    return ot_spi_device_is_tpm_enabled(s) && s->tpm.state == SPI_TPM_IDLE &&
+           (s->spi_regs[R_INTR_STATE] & s->spi_regs[R_INTR_ENABLE] &
+            INTR_TPM_RDFIFO_CMD_END_MASK);
+}
+
+static void ot_spi_device_tpm_pace_spibus(OtSPIDeviceState *s)
+{
+    int64_t now = qemu_clock_get_ns(OT_VIRTUAL_CLOCK);
+    timer_mod(s->tpm.pace_timer, now + SPI_BUS_TPM_PACE_DELAY_NS);
+}
+
+static void ot_spi_device_tpm_resume_bus(void *opaque)
+{
+    OtSPIDeviceState *s = opaque;
+
+    qemu_chr_fe_accept_input(&s->chr);
 }
 
 static void ot_spi_device_update_passthrough_en(OtSPIDeviceState *s)
@@ -2256,12 +2279,15 @@ static void ot_spi_device_spi_regs_write(void *opaque, hwaddr addr,
                                         SPI_REG_NAME(reg), val32, pc);
 
     switch (reg) {
-    case R_INTR_STATE:
+    case R_INTR_STATE: {
+        bool tpm_cmd_end_blocked = ot_spi_device_tpm_is_cmd_end_blocking(s);
         val32 &= INTR_MASK & ~(INTR_TPM_HEADER_NOT_EMPTY_MASK);
         s->spi_regs[reg] &= ~val32; /* RW1C */
         ot_spi_device_update_irqs(s);
-        if (!ot_spi_device_is_tpm_enabled(s) &&
-            !ot_spi_device_flash_is_readbuf_irq(s)) {
+        if (tpm_cmd_end_blocked && !ot_spi_device_tpm_is_cmd_end_blocking(s)) {
+            ot_spi_device_tpm_pace_spibus(s);
+        } else if (!ot_spi_device_is_tpm_enabled(s) &&
+                   !ot_spi_device_flash_is_readbuf_irq(s)) {
             /*
              * no need to trigger the timer if in tpm mode or readbuf IRQs have
              * been cleared.
@@ -2272,11 +2298,17 @@ static void ot_spi_device_spi_regs_write(void *opaque, hwaddr addr,
             qemu_chr_fe_accept_input(&s->chr);
         }
         break;
-    case R_INTR_ENABLE:
+    }
+    case R_INTR_ENABLE: {
+        bool tpm_cmd_end_blocked = ot_spi_device_tpm_is_cmd_end_blocking(s);
         val32 &= INTR_MASK;
         s->spi_regs[reg] = val32;
         ot_spi_device_update_irqs(s);
+        if (tpm_cmd_end_blocked && !ot_spi_device_tpm_is_cmd_end_blocking(s)) {
+            ot_spi_device_tpm_pace_spibus(s);
+        }
         break;
+    }
     case R_INTR_TEST:
         val32 &= INTR_MASK;
         s->spi_regs[R_INTR_TEST] = val32 & INTR_TPM_HEADER_NOT_EMPTY_MASK;
@@ -2543,6 +2575,10 @@ static void ot_spi_device_tpm_regs_write(void *opaque, hwaddr addr,
     switch (reg) {
     case R_TPM_CFG:
         s->tpm_regs[reg] = val32 & 0x1fu;
+        if (!ot_spi_device_is_tpm_enabled(s)) {
+            timer_del(s->tpm.pace_timer);
+            qemu_chr_fe_accept_input(&s->chr);
+        }
         break;
     case R_TPM_ACCESS_1:
     case R_TPM_INT_VECTOR:
@@ -3060,7 +3096,9 @@ static int ot_spi_device_chr_can_receive(void *opaque)
 
     switch (bus->state) {
     case SPI_BUS_IDLE:
-        if (timer_pending(s->flash.irq_timer)) {
+        if (timer_pending(s->flash.irq_timer) ||
+            timer_pending(s->tpm.pace_timer) ||
+            ot_spi_device_tpm_is_cmd_end_blocking(s)) {
             length = 0u;
         } else if (s->csb_poll_enabled &&
                    (s->csb_sync == CSB_RELEASED_LOW_UNSEEN ||
@@ -3360,6 +3398,8 @@ static void ot_spi_device_init(Object *obj)
      */
     f->irq_timer =
         timer_new_ns(OT_VIRTUAL_CLOCK, &ot_spi_device_flash_resume_read, s);
+    s->tpm.pace_timer =
+        timer_new_ns(OT_VIRTUAL_CLOCK, &ot_spi_device_tpm_resume_bus, s);
 }
 
 static void ot_spi_device_class_init(ObjectClass *klass, const void *data)
