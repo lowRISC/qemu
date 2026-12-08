@@ -49,8 +49,10 @@ config OT_DARJEELING
     select OT_OTP_IF
     select OT_OTP_DJ
     select OT_OTP_OT_BE
+    select OT_PAD_RING
     select OT_PINMUX_DJ
     select OT_PLIC_EXT
+    select OT_PROXY
     select OT_PWRMGR
     select OT_RSTMGR
     select OT_ROM_CTRL
@@ -85,7 +87,7 @@ config OT_EARLGREY
     select OT_CLKMGR
     select OT_CSRNG
     select OT_EDN
-    select OT_EG_PAD_RING
+    select OT_PAD_RING
     select OT_ENTROPY_SRC
     select OT_FLASH
     select OT_GPIO_EG
@@ -103,6 +105,7 @@ config OT_EARLGREY
     select OT_PATTGEN
     select OT_PINMUX_EG
     select OT_PLIC_EXT
+    select OT_PROXY
     select OT_PWM
     select OT_PWRMGR
     select OT_ROM_CTRL

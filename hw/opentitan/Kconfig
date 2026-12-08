@@ -56,7 +56,7 @@ config OT_DMA
 config OT_EDN
     bool
 
-config OT_EG_PAD_RING
+config OT_PAD_RING
     bool
 
 config OT_ENTROPY_SRC
@@ -180,6 +180,9 @@ config OT_PRINCE
     bool
 
 config OT_PRNG
+    bool
+
+config OT_PROXY
     bool
 
 config OT_PWM

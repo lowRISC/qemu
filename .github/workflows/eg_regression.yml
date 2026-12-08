@@ -49,6 +49,12 @@ jobs:
         with:
           path: qemu
 
+      - name: Patch OpenTitan for ot-proxy (temporary)
+        run: |
+          if ! grep -q 'ot-proxy.chardev' hw/top_earlgrey/sw/util/qemu.sh; then
+            git apply qemu/tests/opentitan/data/ot-pad-proxy.diff
+          fi
+
       - name: Build QEMU
         working-directory: qemu
         run: |
