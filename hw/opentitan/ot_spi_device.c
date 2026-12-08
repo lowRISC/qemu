@@ -244,6 +244,7 @@ REG32(TPM_READ_FIFO, 0x34u)
  */
 #define SPI_BUS_FLASH_READ_DELAY_NS 10000000
 #define SPI_BUS_FLASH_POLL_DELAY_NS 500000
+#define SPI_BUS_TPM_PACE_DELAY_NS   100000
 
 /*
  * Memory layout extracted from the documentation:
@@ -446,12 +447,16 @@ typedef struct {
     unsigned write_pos;
     unsigned len;
     Fifo8 rdfifo;
+    QEMUTimer *pace_timer;
     unsigned can_receive;
     unsigned transfer_size;
     unsigned reg;
+    uint32_t addr;
     unsigned locality;
     bool read;
     bool should_sw_handle;
+    bool rdfifo_sync_clr;
+    bool rdfifo_cmd_pending;
 } SpiDeviceTpm;
 
 typedef struct {
@@ -795,13 +800,17 @@ static void ot_spi_device_clear_modes(OtSPIDeviceState *s)
     memset(f->buffer, 0u, SPI_FLASH_BUFFER_SIZE);
 
     SpiDeviceTpm *tpm = &s->tpm;
+    timer_del(tpm->pace_timer);
     tpm->state = SPI_TPM_IDLE;
     tpm->can_receive = 1u;
     tpm->transfer_size = 0u;
     tpm->read = false;
     tpm->reg = 0u;
+    tpm->addr = 0u;
     tpm->opcode = 0u;
     tpm->locality = 0u;
+    tpm->rdfifo_sync_clr = true;
+    tpm->rdfifo_cmd_pending = false;
     tpm->write_buffer = &((uint8_t *)s->sram)[SPI_SRAM_TPM_WRITE_OFFSET];
     fifo8_reset(&tpm->rdfifo);
 
@@ -922,6 +931,26 @@ ot_spi_device_flash_pace_spibus_ns(OtSPIDeviceState *s, int64_t delay_ns)
 static void ot_spi_device_flash_pace_spibus(OtSPIDeviceState *s)
 {
     ot_spi_device_flash_pace_spibus_ns(s, SPI_BUS_FLASH_READ_DELAY_NS);
+}
+
+static bool ot_spi_device_tpm_is_cmd_end_blocking(const OtSPIDeviceState *s)
+{
+    return ot_spi_device_is_tpm_enabled(s) && s->tpm.state == SPI_TPM_IDLE &&
+           (s->spi_regs[R_INTR_STATE] & s->spi_regs[R_INTR_ENABLE] &
+            INTR_TPM_RDFIFO_CMD_END_MASK);
+}
+
+static void ot_spi_device_tpm_pace_spibus(OtSPIDeviceState *s)
+{
+    int64_t now = qemu_clock_get_ns(OT_VIRTUAL_CLOCK);
+    timer_mod(s->tpm.pace_timer, now + SPI_BUS_TPM_PACE_DELAY_NS);
+}
+
+static void ot_spi_device_tpm_resume_bus(void *opaque)
+{
+    OtSPIDeviceState *s = opaque;
+
+    qemu_chr_fe_accept_input(&s->chr);
 }
 
 static void ot_spi_device_update_passthrough_en(OtSPIDeviceState *s)
@@ -1050,6 +1079,22 @@ static void ot_spi_device_release(OtSPIDeviceState *s)
     }
 
     s->committed_flash_status = s->spi_regs[R_FLASH_STATUS];
+
+    if (!s->tpm.rdfifo_sync_clr) {
+        s->tpm.rdfifo_sync_clr = true;
+        fifo8_reset(&s->tpm.rdfifo);
+        if (s->tpm.rdfifo_cmd_pending) {
+            s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_RDFIFO_ABORTED_MASK;
+            s->tpm.rdfifo_cmd_pending = false;
+        }
+        s->spi_regs[R_INTR_STATE] |= INTR_TPM_RDFIFO_CMD_END_MASK;
+        update_irq = true;
+    }
+
+    if (s->tpm.state != SPI_TPM_IDLE) {
+        s->tpm.state = SPI_TPM_IDLE;
+        s->tpm.can_receive = 1u;
+    }
 
     if (update_irq) {
         ot_spi_device_update_irqs(s);
@@ -2234,12 +2279,15 @@ static void ot_spi_device_spi_regs_write(void *opaque, hwaddr addr,
                                         SPI_REG_NAME(reg), val32, pc);
 
     switch (reg) {
-    case R_INTR_STATE:
+    case R_INTR_STATE: {
+        bool tpm_cmd_end_blocked = ot_spi_device_tpm_is_cmd_end_blocking(s);
         val32 &= INTR_MASK & ~(INTR_TPM_HEADER_NOT_EMPTY_MASK);
         s->spi_regs[reg] &= ~val32; /* RW1C */
         ot_spi_device_update_irqs(s);
-        if (!ot_spi_device_is_tpm_enabled(s) &&
-            !ot_spi_device_flash_is_readbuf_irq(s)) {
+        if (tpm_cmd_end_blocked && !ot_spi_device_tpm_is_cmd_end_blocking(s)) {
+            ot_spi_device_tpm_pace_spibus(s);
+        } else if (!ot_spi_device_is_tpm_enabled(s) &&
+                   !ot_spi_device_flash_is_readbuf_irq(s)) {
             /*
              * no need to trigger the timer if in tpm mode or readbuf IRQs have
              * been cleared.
@@ -2250,11 +2298,17 @@ static void ot_spi_device_spi_regs_write(void *opaque, hwaddr addr,
             qemu_chr_fe_accept_input(&s->chr);
         }
         break;
-    case R_INTR_ENABLE:
+    }
+    case R_INTR_ENABLE: {
+        bool tpm_cmd_end_blocked = ot_spi_device_tpm_is_cmd_end_blocking(s);
         val32 &= INTR_MASK;
         s->spi_regs[reg] = val32;
         ot_spi_device_update_irqs(s);
+        if (tpm_cmd_end_blocked && !ot_spi_device_tpm_is_cmd_end_blocking(s)) {
+            ot_spi_device_tpm_pace_spibus(s);
+        }
         break;
+    }
     case R_INTR_TEST:
         val32 &= INTR_MASK;
         s->spi_regs[R_INTR_TEST] = val32 & INTR_TPM_HEADER_NOT_EMPTY_MASK;
@@ -2460,9 +2514,17 @@ ot_spi_device_tpm_regs_read(void *opaque, hwaddr addr, unsigned size)
 
     switch (reg) {
     case R_TPM_CMD_ADDR:
-        s->tpm_regs[R_TPM_STATUS] &= ~R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
-        s->spi_regs[R_INTR_STATE] &= ~INTR_TPM_HEADER_NOT_EMPTY_MASK;
-        ot_spi_device_update_irqs(s);
+        if (s->tpm_regs[R_TPM_STATUS] & R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK) {
+            s->tpm_regs[R_TPM_STATUS] &= ~(R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK |
+                                           R_TPM_STATUS_RDFIFO_ABORTED_MASK);
+            s->spi_regs[R_INTR_STATE] &= ~INTR_TPM_HEADER_NOT_EMPTY_MASK;
+            if ((s->tpm_regs[R_TPM_CMD_ADDR] >>
+                 (R_TPM_CMD_ADDR_CMD_SHIFT + TPM_OPCODE_READ_BIT)) &
+                1u) {
+                s->tpm.rdfifo_sync_clr = false;
+            }
+            ot_spi_device_update_irqs(s);
+        }
         /* fall through*/
     case R_TPM_STATUS:
     case R_TPM_CFG:
@@ -2513,6 +2575,10 @@ static void ot_spi_device_tpm_regs_write(void *opaque, hwaddr addr,
     switch (reg) {
     case R_TPM_CFG:
         s->tpm_regs[reg] = val32 & 0x1fu;
+        if (!ot_spi_device_is_tpm_enabled(s)) {
+            timer_del(s->tpm.pace_timer);
+            qemu_chr_fe_accept_input(&s->chr);
+        }
         break;
     case R_TPM_ACCESS_1:
     case R_TPM_INT_VECTOR:
@@ -2843,11 +2909,29 @@ static void ot_spi_device_tpm_idle_state(OtSPIDeviceState *s,
     SpiDeviceTpm *tpm = &s->tpm;
     fifo8_reset(&tpm->rdfifo);
     tpm->write_pos = 0u;
+    tpm->rdfifo_cmd_pending = false;
     tpm->opcode = buf[0u];
     tpm->read = tpm->opcode >> TPM_OPCODE_READ_BIT;
     tpm->transfer_size = (tpm->opcode & TPM_OPCODE_SIZE_MASK) + 1u;
     tpm->state = SPI_TPM_ADDR;
     tpm->can_receive = 3u;
+}
+
+static void ot_spi_device_tpm_push_cmdaddr(OtSPIDeviceState *s)
+{
+    SpiDeviceTpm *tpm = &s->tpm;
+
+    if (tpm->read) {
+        fifo8_reset(&tpm->rdfifo);
+        tpm->rdfifo_cmd_pending = true;
+    } else {
+        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_WRFIFO_PENDING_MASK;
+    }
+    s->tpm_regs[R_TPM_CMD_ADDR] =
+        (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->addr;
+    s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
+    s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
+    ot_spi_device_update_irqs(s);
 }
 
 static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
@@ -2856,6 +2940,7 @@ static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
     g_assert(size == 3u);
     SpiDeviceTpm *tpm = &s->tpm;
     tpm->reg = buf[1u] << 8u | buf[2u];
+    tpm->addr = (buf[0u] << 16u) | tpm->reg;
     tpm->locality = tpm->reg >> 12u;
 
     tpm->can_receive = 1u;
@@ -2867,19 +2952,30 @@ static void ot_spi_device_tpm_addr_state(OtSPIDeviceState *s,
     }
 
     /*
-     * When a read command is handled by software, immediately update
-     * TPM_CMD_ADDR and signal software to fill the FIFO. Return-by-HW
-     * register reads do not update TPM_CMD_ADDR or signal software.
+     * Per spi_tpm.sv StAddr:
+     * - SW-handled reads only push TPM_CMD_ADDR if it is currently empty
+     *   (otherwise defer to SPI_TPM_WAIT) and always wait for SW to fill
+     *   the read FIFO.
+     * - Return-by-HW reads go directly to SPI_TPM_START_BYTE.
+     * - Writes go directly to SPI_TPM_START_BYTE when both CMDADDR and
+     *   WRFIFO are free; otherwise stall in SPI_TPM_WAIT.
      */
-    if (tpm->read && tpm->should_sw_handle) {
-        s->tpm_regs[R_TPM_CMD_ADDR] =
-            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->reg;
-        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
-        s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
-        ot_spi_device_update_irqs(s);
+    if (tpm->read) {
+        if (tpm->should_sw_handle) {
+            if (!(s->tpm_regs[R_TPM_STATUS] &
+                  R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK)) {
+                ot_spi_device_tpm_push_cmdaddr(s);
+            }
+            tpm->state = SPI_TPM_WAIT;
+        } else {
+            tpm->state = SPI_TPM_START_BYTE;
+        }
+    } else if (s->tpm_regs[R_TPM_STATUS] & (R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK |
+                                            R_TPM_STATUS_WRFIFO_PENDING_MASK)) {
+        tpm->state = SPI_TPM_WAIT;
+    } else {
+        tpm->state = SPI_TPM_START_BYTE;
     }
-
-    tpm->state = tpm->should_sw_handle ? SPI_TPM_WAIT : SPI_TPM_START_BYTE;
 }
 
 static void ot_spi_device_tpm_write_state(OtSPIDeviceState *s,
@@ -2890,11 +2986,7 @@ static void ot_spi_device_tpm_write_state(OtSPIDeviceState *s,
     tpm->write_pos += size;
     if (tpm->write_pos >= tpm->transfer_size) {
         tpm->state = SPI_TPM_IDLE;
-        s->tpm_regs[R_TPM_CMD_ADDR] =
-            (tpm->opcode << R_TPM_CMD_ADDR_CMD_SHIFT) | tpm->reg;
-        s->tpm_regs[R_TPM_STATUS] |= R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK;
-        s->spi_regs[R_INTR_STATE] |= INTR_TPM_HEADER_NOT_EMPTY_MASK;
-        ot_spi_device_update_irqs(s);
+        ot_spi_device_tpm_push_cmdaddr(s);
     }
 }
 
@@ -2904,6 +2996,7 @@ static void ot_spi_device_tpm_read_state(OtSPIDeviceState *s, unsigned size,
     SpiDeviceTpm *tpm = &s->tpm;
     g_assert(fifo8_pop_buf(&tpm->rdfifo, tx_buf, size) == size);
     tpm->state = SPI_TPM_IDLE;
+    tpm->rdfifo_cmd_pending = false;
 }
 
 static void ot_spi_device_tpm_read_hw_state(OtSPIDeviceState *s, unsigned size,
@@ -2920,7 +3013,21 @@ static void ot_spi_device_tpm_read_hw_state(OtSPIDeviceState *s, unsigned size,
 static void ot_spi_device_tpm_wait_state(OtSPIDeviceState *s)
 {
     SpiDeviceTpm *tpm = &s->tpm;
-    if (!tpm->read || (fifo8_num_used(&tpm->rdfifo) >= tpm->transfer_size)) {
+    bool cmdaddr_busy =
+        (s->tpm_regs[R_TPM_STATUS] & R_TPM_STATUS_CMDADDR_NOTEMPTY_MASK) != 0u;
+    bool wrfifo_busy =
+        (s->tpm_regs[R_TPM_STATUS] & R_TPM_STATUS_WRFIFO_PENDING_MASK) != 0u;
+
+    if (tpm->read) {
+        if (!tpm->rdfifo_cmd_pending && !cmdaddr_busy) {
+            ot_spi_device_tpm_push_cmdaddr(s);
+            cmdaddr_busy = true;
+        }
+        if (tpm->rdfifo_cmd_pending && !cmdaddr_busy &&
+            (fifo8_num_used(&tpm->rdfifo) >= tpm->transfer_size)) {
+            tpm->state = SPI_TPM_START_BYTE;
+        }
+    } else if (!cmdaddr_busy && !wrfifo_busy) {
         tpm->state = SPI_TPM_START_BYTE;
     }
 }
@@ -2989,7 +3096,9 @@ static int ot_spi_device_chr_can_receive(void *opaque)
 
     switch (bus->state) {
     case SPI_BUS_IDLE:
-        if (timer_pending(s->flash.irq_timer)) {
+        if (timer_pending(s->flash.irq_timer) ||
+            timer_pending(s->tpm.pace_timer) ||
+            ot_spi_device_tpm_is_cmd_end_blocking(s)) {
             length = 0u;
         } else if (s->csb_poll_enabled &&
                    (s->csb_sync == CSB_RELEASED_LOW_UNSEEN ||
@@ -3289,6 +3398,8 @@ static void ot_spi_device_init(Object *obj)
      */
     f->irq_timer =
         timer_new_ns(OT_VIRTUAL_CLOCK, &ot_spi_device_flash_resume_read, s);
+    s->tpm.pace_timer =
+        timer_new_ns(OT_VIRTUAL_CLOCK, &ot_spi_device_tpm_resume_bus, s);
 }
 
 static void ot_spi_device_class_init(ObjectClass *klass, const void *data)
