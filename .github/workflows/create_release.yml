@@ -15,8 +15,9 @@ jobs:
       BUILD_DIR: build
       BRANCH_NAME: ${{ github.ref_name }}
       RELEASE_BIN_ARCHIVE: qemu-ot-earlgrey-${{ inputs.release_tag }}-x86_64-unknown-linux-gnu.tar.gz
+      RELEASE_SRC_ARCHIVE: qemu-ot-${{ inputs.release_tag }}-src.tar.xz
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v3
@@ -42,6 +43,13 @@ jobs:
       - name: Create binary archive
         run: |
           ./scripts/opentitan/make_release.sh "$RELEASE_BIN_ARCHIVE" . "$BUILD_DIR"
+      - name: Create source archive
+        run: |
+          ./scripts/opentitan/make_src_release.sh \
+            "$RELEASE_SRC_ARCHIVE" \
+            . \
+            "qemu-ot-${{ inputs.release_tag }}-src" \
+            "$BUILD_DIR/pyvenv/bin/meson"
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,4 +58,5 @@ jobs:
             --target "$BRANCH_NAME" \
             ${{ inputs.release_tag }} \
             --generate-notes \
-            "$RELEASE_BIN_ARCHIVE#QEMU system emulator"
+            "$RELEASE_BIN_ARCHIVE#QEMU system emulator" \
+            "$RELEASE_SRC_ARCHIVE#QEMU source tarball (with subprojects)"
