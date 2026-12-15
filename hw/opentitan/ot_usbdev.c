@@ -1319,14 +1319,12 @@ static void ot_usbdev_simulate_link_resume(OtUsbdevState *s)
         ibex_irq_set(&s->wkup, 1);
     }
     OtUsbdevLinkState link_state = ot_usbdev_get_link_state(s);
-    if (link_state == OT_USBDEV_LINK_STATE_POWERED_SUSP ||
-        link_state == OT_USBDEV_LINK_STATE_SUSPENDED ||
-        link_state == OT_USBDEV_LINK_STATE_RESUMING) {
-        ot_usbdev_set_raw_link_state(s,
-                                     link_state ==
-                                             OT_USBDEV_LINK_STATE_POWERED_SUSP ?
-                                         OT_USBDEV_LINK_STATE_POWERED :
-                                         OT_USBDEV_LINK_STATE_ACTIVE);
+    if (link_state == OT_USBDEV_LINK_STATE_POWERED_SUSP) {
+        ot_usbdev_set_raw_link_state(s, OT_USBDEV_LINK_STATE_POWERED);
+        s->regs[R_USBDEV_INTR_STATE] |= USBDEV_INTR_LINK_RESUME_MASK;
+    } else if (link_state == OT_USBDEV_LINK_STATE_SUSPENDED ||
+               link_state == OT_USBDEV_LINK_STATE_RESUMING) {
+        ot_usbdev_set_raw_link_state(s, OT_USBDEV_LINK_STATE_ACTIVE_NOSOF);
         s->regs[R_USBDEV_INTR_STATE] |= USBDEV_INTR_LINK_RESUME_MASK;
         int64_t now = qemu_clock_get_us(OT_VIRTUAL_CLOCK);
         timer_mod(&s->frame_timer, now + OT_USBDEV_FRAME_TIME_US);
@@ -1343,8 +1341,9 @@ static void ot_usbdev_simulate_link_reset(OtUsbdevState *s)
         s->aon_wake_events = s->regs[R_WAKE_EVENTS];
         s->aon_cdc_dst_qs = s->aon_wake_events;
         ibex_irq_set(&s->wkup, 1);
-        ot_usbdev_server_report_connected(s, false);
-        return;
+        if (resettable_is_in_reset(OBJECT(s))) {
+            return;
+        }
     }
     if (timer_pending(&s->bus_reset_timer)) {
         error_report("%s: %s: Simulating a link reset while a bus reset is "
@@ -1646,7 +1645,12 @@ static void ot_usbdev_advance_transfer_in(OtUsbdevState *s, uint8_t epnum)
     hwaddr reg = R_CONFIGIN_0 + epnum;
     uint32_t configin = s->regs[reg];
     bool ready = (bool)SHARED_FIELD_EX32(configin, CONFIGIN_RDY);
-    uint32_t pkt_size = SHARED_FIELD_EX32(configin, CONFIGIN_SIZE);
+    /*
+     * RTL (usb_fs_nb_in_pe.sv) uses a 6-bit byte offset (in_ep_get_addr_o),
+     * terminating any packet at 64 bytes even if CONFIGIN.SIZE > 64.
+     */
+    uint32_t pkt_size = MIN(SHARED_FIELD_EX32(configin, CONFIGIN_SIZE),
+                            OT_USBDEV_MAX_PACKET_SIZE);
     uint8_t buf_id = (uint8_t)SHARED_FIELD_EX32(configin, CONFIGIN_BUFFER);
 
     /* Nothing to do if no packet is ready */
@@ -1668,32 +1672,43 @@ static void ot_usbdev_advance_transfer_in(OtUsbdevState *s, uint8_t epnum)
 
     trace_ot_usbdev_packet_sent(s->ot_id, epnum, buf_id, pkt_size);
 
+    /* Check for overflow before committing ACK-dependent state */
+    bool is_iso = (s->regs[R_IN_ISO] & (1u << epnum)) != 0u;
+    OtUsbdevServerTransferStatus ovf_status =
+        s->usb_host ? OT_USBDEV_SERVER_STATUS_OVERFLOW :
+                      OT_USBDEV_SERVER_STATUS_ERROR;
+    if (pkt_size > xfer->max_packet_size || pkt_size > xfer->recv_rem) {
+        const char *msg = pkt_size > xfer->max_packet_size ?
+                              "device sent packet bigger than max packet size" :
+                              "device sent more data than expected";
+        if (is_iso) {
+            /* ISO IN has no ACK phase: always retire without toggling */
+            configin = SHARED_FIELD_DP32(configin, CONFIGIN_RDY, 0u);
+            s->regs[reg] = configin;
+            s->regs[R_IN_SENT] |= 1u << epnum;
+        } else {
+            /*
+             * Non-ISO IN babble/overflow: host does not ACK, so RTL times out
+             * and rolls back (LINK_IN_ERR, RDY stays 1, IN_SENT and
+             * IN_DATA_TOGGLE unchanged).
+             */
+            s->regs[R_USBDEV_INTR_STATE] |= USBDEV_INTR_LINK_IN_ERR_MASK;
+        }
+        ot_usbdev_update_irqs(s);
+        ot_usbdev_complete_transfer_in(s, epnum, ovf_status, msg);
+        return;
+    }
+
     /* Mark the packet as sent and acknowledged by the host */
     configin = SHARED_FIELD_DP32(configin, CONFIGIN_RDY, 0u);
     s->regs[reg] = configin;
-    if (!(s->regs[R_IN_ISO] & (1u << epnum))) {
+    if (!is_iso) {
         s->regs[R_IN_DATA_TOGGLE] ^=
             FIELD_DP32(0u, IN_DATA_TOGGLE, STATUS, 1u << epnum);
     }
     s->regs[R_IN_SENT] |= 1u << epnum;
     ot_usbdev_pace_usb_chr(s, 500000LL);
     ot_usbdev_update_irqs(s);
-
-    /* Check for overflow */
-    OtUsbdevServerTransferStatus ovf_status =
-        s->usb_host ? OT_USBDEV_SERVER_STATUS_OVERFLOW :
-                      OT_USBDEV_SERVER_STATUS_ERROR;
-    if (pkt_size > xfer->max_packet_size) {
-        ot_usbdev_complete_transfer_in(
-            s, epnum, ovf_status,
-            "device sent packet bigger than max packet size");
-        return;
-    }
-    if (pkt_size > xfer->recv_rem) {
-        ot_usbdev_complete_transfer_in(s, epnum, ovf_status,
-                                       "device sent more data than expected");
-        return;
-    }
 
     /* Copy data and advance buffers */
     ot_usbdev_read_buffer(s, buf_id, xfer->recv_buf, pkt_size);
@@ -1783,10 +1798,12 @@ again:
     rx_fifo_entry = FIELD_DP32(rx_fifo_entry, RXFIFO, SIZE, size);
     ot_fifo32_push(&s->rx_fifo, rx_fifo_entry);
 
-    if (epnum == 0u || !(s->regs[R_OUT_ISO] & (1u << epnum))) {
-        s->regs[R_OUT_DATA_TOGGLE] ^=
-            FIELD_DP32(0u, OUT_DATA_TOGGLE, STATUS, 1u << epnum);
-    }
+    /*
+     * RTL (usb_fs_nb_out_pe.sv) flips OUT_DATA_TOGGLE on every accepted OUT
+     * packet, including ISO OUT (StRcvdIsoDataEnd sets new_pkt_end).
+     */
+    s->regs[R_OUT_DATA_TOGGLE] ^=
+        FIELD_DP32(0u, OUT_DATA_TOGGLE, STATUS, 1u << epnum);
 
     trace_ot_usbdev_packet_received(s->ot_id, epnum, buf_id, size);
 
@@ -2849,6 +2866,17 @@ static void ot_usbdev_server_process_transfer(OtUsbdevState *s)
         trace_ot_usbdev_server_protocol_error(
             s->ot_id,
             "TRANSFER packet with unexpected payload size, ignoring packet");
+        return;
+    }
+
+    if (xfer.address != ot_usbdev_get_address(s)) {
+        trace_ot_usbdev_transfer(s->ot_id, server->recv_pkt.id, epnum,
+                                 dir_in ? "IN" : "OUT", xfer.flags,
+                                 xfer.packet_size, xfer.transfer_size,
+                                 "error (mismatching address)");
+        ot_usbdev_server_complete_transfer(s, server->recv_pkt.id,
+                                           OT_USBDEV_SERVER_STATUS_ERROR, 0u,
+                                           NULL, 0u, "mismatching address");
         return;
     }
 
