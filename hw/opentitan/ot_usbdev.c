@@ -37,6 +37,8 @@
 #include "qemu/error-report.h"
 #include "qemu/fifo8.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
+#include "qemu/queue.h"
 #include "qapi/error.h"
 #include "chardev/char-fe.h"
 #include "hw/opentitan/ot_alert.h"
@@ -445,6 +447,14 @@ typedef struct {
     bool device_connected; /* Have reported CONNECT to the client? */
 } OtUsbdevServer;
 
+typedef struct OtUsbdevHostCmd {
+    QSIMPLEQ_ENTRY(OtUsbdevHostCmd) entry;
+    uint32_t cmd;
+    uint32_t id;
+    size_t size;
+    uint8_t *data;
+} OtUsbdevHostCmd;
+
 struct OtUsbdevState {
     SysBusDevice parent_obj;
     struct {
@@ -487,6 +497,10 @@ struct OtUsbdevState {
     /* Communication device for the USB protocol. */
     CharFrontend usb_chr;
     OtUsbdevServer usb_server;
+    char *libusb_sock;
+    OtUsbHostState *usb_host;
+    QSIMPLEQ_HEAD(, OtUsbdevHostCmd) host_cmd_queue;
+    QEMUBH *host_cmd_bh;
 
     /*
      * Timer to handle bus reset. While this timer is pending,
@@ -1142,11 +1156,16 @@ static void ot_usbdev_update_vbus(OtUsbdevState *s)
                     FIELD_DP32(s->regs[R_USBCTRL], USBCTRL, DEVICE_ADDRESS, 0u);
             }
 
+            if (s->usb_host) {
+                ot_usbdev_server_report_connected(s, false);
+            }
             ot_usbdev_cancel_all_transfers(s, "VBUS was disconnected");
             /* If there is no host then any SOF or reset signalling stops. */
             timer_del(&s->frame_timer);
             timer_del(&s->bus_reset_timer);
-            ot_usbdev_server_report_connected(s, false);
+            if (!s->usb_host) {
+                ot_usbdev_server_report_connected(s, false);
+            }
         }
     }
 
@@ -1262,7 +1281,11 @@ static void ot_usbdev_link_reset_complete(void *opaque)
         s->frozen_frame = 0u;
         ot_usbdev_schedule_frame_timer(s);
     }
-    qemu_chr_fe_accept_input(&s->usb_chr);
+    if (s->usb_host) {
+        qemu_bh_schedule(s->host_cmd_bh);
+    } else {
+        qemu_chr_fe_accept_input(&s->usb_chr);
+    }
 }
 
 /*
@@ -1368,7 +1391,11 @@ static void ot_usbdev_simulate_link_reset(OtUsbdevState *s)
 static void ot_usbdev_pace_timer_expired(void *opaque)
 {
     OtUsbdevState *s = opaque;
-    qemu_chr_fe_accept_input(&s->usb_chr);
+    if (s->usb_host) {
+        qemu_bh_schedule(s->host_cmd_bh);
+    } else {
+        qemu_chr_fe_accept_input(&s->usb_chr);
+    }
 }
 
 static void ot_usbdev_pace_usb_chr(OtUsbdevState *s, int64_t delay_ns)
@@ -1491,13 +1518,16 @@ void ot_usbdev_complete_transfer_in(OtUsbdevState *s, uint8_t epnum,
         return;
     }
 
+    uint32_t id = xfer->id;
     uint32_t xfered_len = xfer->xfer_len - xfer->recv_rem;
-    ot_usbdev_server_complete_transfer(s, xfer->id, status, xfered_len,
-                                       xfer->xfer_buf, xfered_len, msg);
+    uint8_t *xfer_buf = xfer->xfer_buf;
 
-    /* cleanup */
-    g_free(xfer->xfer_buf);
+    /* Clear slot before notifying host to keep state clean on re-entry */
     memset(xfer, 0, sizeof(OtUsbdevServerEpInXfer));
+
+    ot_usbdev_server_complete_transfer(s, id, status, xfered_len, xfer_buf,
+                                       xfered_len, msg);
+    g_free(xfer_buf);
 }
 
 /*
@@ -1522,13 +1552,16 @@ void ot_usbdev_complete_transfer_out(OtUsbdevState *s, uint8_t epnum,
         return;
     }
 
+    uint32_t id = xfer->id;
     uint32_t xfered_len = xfer->xfer_len - xfer->send_rem;
-    ot_usbdev_server_complete_transfer(s, xfer->id, status, xfered_len, NULL,
-                                       0u, msg);
+    uint8_t *xfer_buf = xfer->xfer_buf;
 
-    /* cleanup */
-    g_free(xfer->xfer_buf);
+    /* Clear slot before notifying host to keep state clean on re-entry */
     memset(xfer, 0, sizeof(OtUsbdevServerEpOutXfer));
+
+    ot_usbdev_server_complete_transfer(s, id, status, xfered_len, NULL, 0u,
+                                       msg);
+    g_free(xfer_buf);
 }
 
 /*
@@ -1647,14 +1680,17 @@ static void ot_usbdev_advance_transfer_in(OtUsbdevState *s, uint8_t epnum)
     ot_usbdev_update_irqs(s);
 
     /* Check for overflow */
+    OtUsbdevServerTransferStatus ovf_status =
+        s->usb_host ? OT_USBDEV_SERVER_STATUS_OVERFLOW :
+                      OT_USBDEV_SERVER_STATUS_ERROR;
     if (pkt_size > xfer->max_packet_size) {
         ot_usbdev_complete_transfer_in(
-            s, epnum, OT_USBDEV_SERVER_STATUS_ERROR,
+            s, epnum, ovf_status,
             "device sent packet bigger than max packet size");
         return;
     }
     if (pkt_size > xfer->recv_rem) {
-        ot_usbdev_complete_transfer_in(s, epnum, OT_USBDEV_SERVER_STATUS_ERROR,
+        ot_usbdev_complete_transfer_in(s, epnum, ovf_status,
                                        "device sent more data than expected");
         return;
     }
@@ -2440,6 +2476,11 @@ static void ot_usbdev_server_write_packet(
     OtUsbdevState *s, OtUsbdevServerCmd cmd, uint32_t id, const uint8_t *data0,
     size_t size0, const uint8_t *data1, size_t size1)
 {
+    if (s->usb_host) {
+        ot_usb_host_on_device_event(s->usb_host, cmd, id, data0, size0, data1,
+                                    size1);
+        return;
+    }
     /*
      * @todo Update this to handle partial writes, by adding them to a queue and
      * using a watch callback
@@ -2474,6 +2515,16 @@ static void ot_usbdev_server_write_packet(
     }
 }
 
+static void ot_usbdev_host_cmd_queue_clear(OtUsbdevState *s)
+{
+    while (!QSIMPLEQ_EMPTY(&s->host_cmd_queue)) {
+        OtUsbdevHostCmd *item = QSIMPLEQ_FIRST(&s->host_cmd_queue);
+        QSIMPLEQ_REMOVE_HEAD(&s->host_cmd_queue, entry);
+        g_free(item->data);
+        g_free(item);
+    }
+}
+
 /*
  * Report a (dis)connection event to the client.
  *
@@ -2491,6 +2542,9 @@ void ot_usbdev_server_report_connected(OtUsbdevState *s, bool connected)
         return;
     }
     s->usb_server.device_connected = connected;
+    if (!connected && s->usb_host) {
+        ot_usbdev_host_cmd_queue_clear(s);
+    }
 
     /* @todo clarify ID to use */
     ot_usbdev_server_write_packet(s,
@@ -2661,9 +2715,19 @@ static void ot_usbdev_server_process_transfer_in(
                                            OT_USBDEV_SERVER_STATUS_ERROR, 0u,
                                            NULL, 0u,
                                            "transfer already pending");
+        return;
     }
 
     /* @todo check for unknown flags */
+    if (max_packet_size == 0u || max_packet_size > OT_USBDEV_MAX_PACKET_SIZE) {
+        trace_ot_usbdev_transfer(s->ot_id, server->recv_pkt.id, ep, "IN", flags,
+                                 max_packet_size, transfer_size,
+                                 "error (invalid max packet size)");
+        ot_usbdev_server_complete_transfer(s, server->recv_pkt.id,
+                                           OT_USBDEV_SERVER_STATUS_ERROR, 0u,
+                                           NULL, 0u, "invalid max packet size");
+        return;
+    }
 
     trace_ot_usbdev_transfer(s->ot_id, server->recv_pkt.id, ep, "IN", flags,
                              max_packet_size, transfer_size, "accepted");
@@ -2700,12 +2764,21 @@ static void ot_usbdev_server_process_transfer_out(
                                            OT_USBDEV_SERVER_STATUS_ERROR, 0u,
                                            NULL, 0u,
                                            "transfer already pending");
+        return;
     }
 
     /* @todo check for unknown flags */
     bool zlp = (flags & OT_USBDEV_SERVER_FLAG_ZLP) != 0u;
 
-    /* @todo check max packet size is smaller than buffer size! */
+    if (max_packet_size == 0u || max_packet_size > OT_USBDEV_MAX_PACKET_SIZE) {
+        trace_ot_usbdev_transfer(s->ot_id, server->recv_pkt.id, ep, "OUT",
+                                 flags, max_packet_size, transfer_size,
+                                 "error (invalid max packet size)");
+        ot_usbdev_server_complete_transfer(s, server->recv_pkt.id,
+                                           OT_USBDEV_SERVER_STATUS_ERROR, 0u,
+                                           NULL, 0u, "invalid max packet size");
+        return;
+    }
 
     trace_ot_usbdev_transfer(s->ot_id, server->recv_pkt.id, ep, "OUT", flags,
                              max_packet_size, transfer_size, "accepted");
@@ -2716,8 +2789,10 @@ static void ot_usbdev_server_process_transfer_out(
     /* record transfer */
     xfer->id = server->recv_pkt.id;
     /* @todo do some basic checks on reasonable length? */
-    xfer->xfer_buf = g_malloc(transfer_size);
-    memcpy(xfer->xfer_buf, data, transfer_size);
+    if (transfer_size > 0u) {
+        xfer->xfer_buf = g_malloc(transfer_size);
+        memcpy(xfer->xfer_buf, data, transfer_size);
+    }
     xfer->xfer_len = transfer_size;
     xfer->max_packet_size = max_packet_size;
     xfer->send_buf = xfer->xfer_buf;
@@ -2854,9 +2929,19 @@ static void ot_usbdev_server_process_packet(OtUsbdevState *s)
         ot_usbdev_server_process_cancel(s);
         break;
     case OT_USBDEV_SERVER_CMD_SUSPEND:
+        if (resettable_is_in_reset(OBJECT(s))) {
+            trace_ot_usbdev_server_protocol_error(
+                s->ot_id, "SUSPEND when device is in reset, ignoring packet");
+            break;
+        }
         ot_usbdev_simulate_link_suspend(s);
         break;
     case OT_USBDEV_SERVER_CMD_RESUME:
+        if (resettable_is_in_reset(OBJECT(s))) {
+            trace_ot_usbdev_server_protocol_error(
+                s->ot_id, "RESUME when device is in reset, ignoring packet");
+            break;
+        }
         ot_usbdev_simulate_link_resume(s);
         break;
     default:
@@ -2953,6 +3038,59 @@ static void ot_usbdev_chr_usb_event_handler(void *opaque, QEMUChrEvent event)
     }
 }
 
+static void ot_usbdev_host_cmd_bh(void *opaque)
+{
+    OtUsbdevState *s = opaque;
+
+    while (!QSIMPLEQ_EMPTY(&s->host_cmd_queue)) {
+        if (timer_pending(&s->bus_reset_timer)) {
+            return;
+        }
+        if (qemu_clock_get_ns(OT_VIRTUAL_CLOCK) < s->usb_pace_until_ns) {
+            return;
+        }
+
+        OtUsbdevHostCmd *item = QSIMPLEQ_FIRST(&s->host_cmd_queue);
+        QSIMPLEQ_REMOVE_HEAD(&s->host_cmd_queue, entry);
+
+        OtUsbdevServer *server = &s->usb_server;
+        ot_usbdev_server_reset_recv_state(s);
+        server->recv_pkt.cmd = item->cmd;
+        server->recv_pkt.size = (uint32_t)item->size;
+        server->recv_pkt.id = item->id;
+        server->recv_data = item->data;
+        g_free(item);
+
+        ot_usbdev_server_process_packet(s);
+    }
+}
+
+static void ot_usbdev_host_inject_cb(void *opaque, uint32_t cmd, uint32_t id,
+                                     const uint8_t *data0, size_t size0,
+                                     const uint8_t *data1, size_t size1)
+{
+    OtUsbdevState *s = opaque;
+    g_assert(size0 == 0u || data0 != NULL);
+    g_assert(size1 == 0u || data1 != NULL);
+    g_assert(size0 <= UINT32_MAX - size1);
+    OtUsbdevHostCmd *item = g_new0(OtUsbdevHostCmd, 1);
+    size_t total = size0 + size1;
+    item->cmd = cmd;
+    item->id = id;
+    item->size = total;
+    if (total > 0) {
+        item->data = g_malloc(total);
+        if (size0 > 0) {
+            memcpy(item->data, data0, size0);
+        }
+        if (size1 > 0) {
+            memcpy(item->data + size0, data1, size1);
+        }
+    }
+    QSIMPLEQ_INSERT_TAIL(&s->host_cmd_queue, item, entry);
+    qemu_bh_schedule(s->host_cmd_bh);
+}
+
 /*
  * QEMU Initialization
  */
@@ -2966,6 +3104,7 @@ static const Property ot_usbdev_properties[] = {
      * Communication device used to emulate a USB host.
      */
     DEFINE_PROP_CHR("chardev-usb", OtUsbdevState, usb_chr),
+    DEFINE_PROP_STRING("libusb-sock", OtUsbdevState, libusb_sock),
 };
 
 static const MemoryRegionOps ot_usbdev_ops = {
@@ -3027,8 +3166,6 @@ static void ot_usbdev_reset_enter(Object *obj, ResetType type)
         c->parent_phases.enter(obj, type);
     }
 
-    ot_usbdev_cancel_all_transfers(s, "device going into reset");
-
     bool is_sw_usb_rst =
         (type == RESET_TYPE_WAKEUP) && !ot_rstmgr_is_internal_reset();
     bool is_por = !is_sw_usb_rst && ot_rstmgr_is_por_reset();
@@ -3038,10 +3175,18 @@ static void ot_usbdev_reset_enter(Object *obj, ResetType type)
     uint32_t saved_cdc_dst_qs = s->aon_cdc_dst_qs;
     bool saved_dppullup = s->aon_dppullup_en;
     bool saved_dnpullup = s->aon_dnpullup_en;
-
-    if (!keep_aon &&
+    bool report_disc =
+        !keep_aon &&
         ot_usbdev_get_link_state(s) != OT_USBDEV_LINK_STATE_DISCONNECTED &&
-        ot_usbdev_has_vbus(s)) {
+        ot_usbdev_has_vbus(s);
+
+    if (s->usb_host && report_disc) {
+        ot_usbdev_server_report_connected(s, false);
+    }
+
+    ot_usbdev_cancel_all_transfers(s, "device going into reset");
+
+    if (!s->usb_host && report_disc) {
         ot_usbdev_server_report_connected(s, false);
     }
     s->aon_dppullup_en = false;
@@ -3060,6 +3205,9 @@ static void ot_usbdev_reset_enter(Object *obj, ResetType type)
     timer_del(&s->bus_reset_timer);
     timer_del(&s->usb_pace_timer);
     s->usb_pace_until_ns = 0;
+    if (!keep_aon && s->usb_host) {
+        ot_usbdev_host_cmd_queue_clear(s);
+    }
 
     /* See BFM (dut_reset) */
     memset(s->regs, 0u, sizeof(s->regs));
@@ -3113,21 +3261,41 @@ static void ot_usbdev_reset_exit(Object *obj, ResetType type)
 
     ot_usbdev_update_vbus(s);
     ot_usbdev_update_fifos_status(s);
+    if (s->host_cmd_bh && !QSIMPLEQ_EMPTY(&s->host_cmd_queue)) {
+        qemu_bh_schedule(s->host_cmd_bh);
+    }
 }
 
 static void ot_usbdev_realize(DeviceState *dev, Error **errp)
 {
     OtUsbdevState *s = OT_USBDEV(dev);
-    (void)errp;
-
-    qemu_chr_fe_set_handlers(&s->usb_chr, &ot_usbdev_chr_usb_can_receive,
-                             &ot_usbdev_chr_usb_receive,
-                             &ot_usbdev_chr_usb_event_handler, NULL, s, NULL,
-                             true);
 
     g_assert(s->ot_id);
     g_assert(s->usbclk_name);
     g_assert(s->aonclk_name);
+
+    if (s->libusb_sock && s->libusb_sock[0]) {
+        if (qemu_chr_fe_backend_connected(&s->usb_chr)) {
+            error_setg(errp,
+                       "%s: chardev-usb and libusb-sock are mutually exclusive",
+                       s->ot_id);
+            return;
+        }
+        s->host_cmd_bh = qemu_bh_new(&ot_usbdev_host_cmd_bh, s);
+        s->usb_host = ot_usb_host_create(s->libusb_sock,
+                                         &ot_usbdev_host_inject_cb, s, errp);
+        if (!s->usb_host) {
+            g_clear_pointer(&s->host_cmd_bh, qemu_bh_delete);
+            return;
+        }
+        ot_usbdev_server_open(s);
+        s->usb_server.hello_done = true;
+    } else {
+        qemu_chr_fe_set_handlers(&s->usb_chr, &ot_usbdev_chr_usb_can_receive,
+                                 &ot_usbdev_chr_usb_receive,
+                                 &ot_usbdev_chr_usb_event_handler, NULL, s,
+                                 NULL, true);
+    }
 
     qdev_init_gpio_in_named(DEVICE(s), &ot_usbdev_clock_input, "clock-in", 1);
 }
@@ -3168,6 +3336,22 @@ static void ot_usbdev_init(Object *obj)
                   &ot_usbdev_pace_timer_expired, s);
     timer_init_us(&s->frame_timer, OT_VIRTUAL_CLOCK,
                   &ot_usbdev_frame_timer_expired, s);
+    QSIMPLEQ_INIT(&s->host_cmd_queue);
+}
+
+static void ot_usbdev_unrealize(DeviceState *dev)
+{
+    OtUsbdevState *s = OT_USBDEV(dev);
+    timer_del(&s->frame_timer);
+    timer_del(&s->bus_reset_timer);
+    timer_del(&s->usb_pace_timer);
+    OtUsbHostState *host = s->usb_host;
+    s->usb_host = NULL;
+    if (host) {
+        ot_usb_host_destroy(host);
+    }
+    ot_usbdev_host_cmd_queue_clear(s);
+    g_clear_pointer(&s->host_cmd_bh, qemu_bh_delete);
 }
 
 static void ot_usbdev_class_init(ObjectClass *klass, const void *data)
@@ -3176,6 +3360,7 @@ static void ot_usbdev_class_init(ObjectClass *klass, const void *data)
     (void)data;
 
     dc->realize = &ot_usbdev_realize;
+    dc->unrealize = &ot_usbdev_unrealize;
     device_class_set_props(dc, ot_usbdev_properties);
     /* @todo: check what does DEVICE_CATEGORY_USB entail? */
     set_bit(DEVICE_CATEGORY_USB, dc->categories);
