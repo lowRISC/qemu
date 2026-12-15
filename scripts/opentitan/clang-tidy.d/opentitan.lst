@@ -1,3 +1,4 @@
+contrib/ot-usb-shim/*.c
 hw/misc/pulp_rv_dm.c
 hw/opentitan/*.c
 hw/riscv/debug.c

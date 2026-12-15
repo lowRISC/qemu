@@ -58,6 +58,7 @@ jobs:
       - name: Build QEMU
         working-directory: qemu
         run: |
+          sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev
           ./configure \
             --target-list=riscv32-softmmu \
             --without-default-features \
@@ -65,7 +66,7 @@ jobs:
             --disable-tools \
             --enable-trace-backends=log
 
-          ninja -C build qemu-system-riscv32
+          ninja -C build qemu-system-riscv32 contrib/ot-usb-shim/libot_libusb_shim.so
 
       - name: Run OpenTitan regressions
         shell: bash

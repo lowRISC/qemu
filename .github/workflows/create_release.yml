@@ -28,7 +28,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libpixman-1-dev
+          sudo apt-get install -y ninja-build libpixman-1-dev libusb-1.0-0-dev
       - name: Configure
         run: |
           mkdir "$BUILD_DIR"
