@@ -50,10 +50,11 @@
 #include "hw/riscv/ibex_clock_src.h"
 #include "hw/riscv/ibex_common.h"
 #include "hw/riscv/ibex_irq.h"
+#include "ot_usb_host.h"
 #include "trace.h"
 
 
-#define USBDEV_PARAM_N_ENDPOINTS 12u
+#define USBDEV_PARAM_N_ENDPOINTS OT_USBDEV_N_ENDPOINTS
 #define USBDEV_PARAM_NUM_ALERTS  1u
 #define USBDEV_PARAM_REG_WIDTH   32u
 
@@ -66,7 +67,6 @@
 #define OT_USBDEV_RX_FIFO_DEPTH       8u
 #define OT_USBDEV_AV_SETUP_FIFO_DEPTH 4u
 #define OT_USBDEV_AV_OUT_FIFO_DEPTH   8u
-#define OT_USBDEV_MAX_PACKET_SIZE     64u
 #define OT_USBDEV_BUFFER_COUNT        32u
 
 /*
@@ -77,9 +77,6 @@
 
 /* Time in microseconds of a frame (fixed by spec). */
 #define OT_USBDEV_FRAME_TIME_US 1000u
-
-/* Standard constants */
-#define OT_USBDEV_SETUP_PACKET_SIZE 8u
 
 /* NOLINTNEXTLINE(misc-redundant-expression) */
 static_assert(USBDEV_PARAM_N_ENDPOINTS == 12u,
@@ -349,26 +346,10 @@ static_assert(USBDEV_PARAM_NUM_ALERTS == 1u,
               "This only supports a single alert (fault)");
 
 /*
- * USB server protocol
+ * USB server protocol framing (shared command/packet types in ot_usb_host.h).
  *
  * The protocol is documented in docs/opentitan/ot_usbdev.md
  */
-
-typedef enum {
-    OT_USBDEV_SERVER_CMD_INVALID,
-    OT_USBDEV_SERVER_CMD_HELLO,
-    OT_USBDEV_SERVER_CMD_VBUS_ON,
-    OT_USBDEV_SERVER_CMD_VBUS_OFF,
-    OT_USBDEV_SERVER_CMD_CONNECT,
-    OT_USBDEV_SERVER_CMD_DISCONNECT,
-    OT_USBDEV_SERVER_CMD_RESET,
-    OT_USBDEV_SERVER_CMD_RESUME,
-    OT_USBDEV_SERVER_CMD_SUSPEND,
-    OT_USBDEV_SERVER_CMD_SETUP,
-    OT_USBDEV_SERVER_CMD_TRANSFER,
-    OT_USBDEV_SERVER_CMD_COMPLETE,
-    OT_USBDEV_SERVER_CMD_CANCEL,
-} OtUsbdevServerCmd;
 
 typedef struct {
     uint32_t cmd; /* Command, see OtUsbdevServerCmd */
@@ -392,49 +373,6 @@ typedef struct {
 static_assert(sizeof(OtUsbdevServerHelloPkt) == 8u,
               "Hello packet has the wrong size");
 
-typedef struct {
-    uint8_t address;
-    uint8_t endpoint;
-    uint8_t reserved[2];
-    uint8_t setup[OT_USBDEV_SETUP_PACKET_SIZE];
-} OtUsbdevServerSetupPkt;
-
-static_assert(sizeof(OtUsbdevServerSetupPkt) == 12u,
-              "Setup packet has the wrong size");
-
-#define OT_USBDEV_EP_DIR_IN   0x80u
-#define OT_USBDEV_EP_NUM_MASK 0x7fu
-
-typedef enum {
-    OT_USBDEV_SERVER_FLAG_ZLP = 1u << 0u,
-} OtUsbdevServerTransferFlags;
-
-typedef struct {
-    uint8_t address;
-    uint8_t endpoint;
-    uint16_t packet_size;
-    uint8_t flags;
-    uint8_t reserved[3];
-    uint32_t transfer_size;
-} OtUsbdevServerTransferPkt;
-
-static_assert(sizeof(OtUsbdevServerTransferPkt) == 12u,
-              "Transfer packet has the wrong size");
-
-typedef enum {
-    OT_USBDEV_SERVER_STATUS_SUCCESS,
-    OT_USBDEV_SERVER_STATUS_STALLED,
-    OT_USBDEV_SERVER_STATUS_CANCELLED,
-    OT_USBDEV_SERVER_STATUS_ERROR,
-} OtUsbdevServerTransferStatus;
-
-typedef struct {
-    uint32_t xfer_id;
-} OtUsbdevServerCancelPkt;
-
-static_assert(sizeof(OtUsbdevServerCancelPkt) == 4u,
-              "Cancel packet has the wrong size");
-
 #define XFER_STATUS_ENTRY(_name) \
     [OT_USBDEV_SERVER_STATUS_##_name] = stringify(_name)
 
@@ -444,6 +382,7 @@ static const char *XFER_STATUS_NAME[] = {
     XFER_STATUS_ENTRY(STALLED),
     XFER_STATUS_ENTRY(CANCELLED),
     XFER_STATUS_ENTRY(ERROR),
+    XFER_STATUS_ENTRY(OVERFLOW),
     /* clang-format on */
 };
 #undef XFER_STATUS_ENTRY
@@ -452,12 +391,6 @@ static const char *XFER_STATUS_NAME[] = {
     (((unsigned)(_st_)) < ARRAY_SIZE(XFER_STATUS_NAME) ? \
          XFER_STATUS_NAME[(_st_)] : \
          "?")
-
-typedef struct {
-    uint8_t status;
-    uint8_t reserved[3];
-    uint32_t transfer_size;
-} OtUsbdevServerCompletePkt;
 
 /* State machine for the server receive path */
 typedef enum {
