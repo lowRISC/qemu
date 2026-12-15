@@ -4596,6 +4596,10 @@ if have_tools
   endif
 endif
 
+if host_os == 'linux' and config_all_devices.has_key('CONFIG_OT_USBDEV')
+  subdir('contrib/ot-usb-shim')
+endif
+
 if stap.found()
   foreach t: traceable
     foreach stp: [
